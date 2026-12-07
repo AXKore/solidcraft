@@ -464,7 +464,7 @@ fn the_grid_never_leaves_out_a_point_within_its_tolerance() {
             let d = rng.jitter(tol);
             let other = base + d;
             let grid = Near::new(tol, [(0, other), (1, base + Vec2::new(tol * 5.0, 0.0))]).unwrap_or_else(|| panic!("{base:?} won't key at {tol}"));
-            let found = grid.around(base).unwrap_or_default();
+            let found: Vec<usize> = grid.around(base).into_iter().flatten().collect();
             if other.dist(base) <= tol {
                 assert!(found.contains(&0), "{other:?} within {tol} of {base:?} left out");
             }
@@ -480,7 +480,41 @@ fn numbers_the_grid_cant_key_fall_back_to_the_scan() {
     for p in [Vec2::new(f64::NAN, 0.0), Vec2::new(0.0, f64::INFINITY), Vec2::new(1e300, 0.0), Vec2::new(0.0, -1e300)] {
         assert!(Near::new(TOL, [(0, Vec2::new(1.0, 1.0)), (1, p)]).is_none(), "{p:?}");
         let grid = Near::new(TOL, [(0, Vec2::new(1.0, 1.0))]);
-        assert!(grid.is_some_and(|g| g.around(p).is_none()), "{p:?}");
+        assert!(grid.as_ref().is_some_and(|g| g.around(p).is_none()), "{p:?}");
+    }
+}
+
+/// The items round a point, merged one at a time from the nine cells, are the ones the cells'
+/// lists put together, sorted and each kept once gave: many items in one cell, items in several
+/// cells, items far apart.
+#[test]
+fn the_cells_round_a_point_give_each_item_once_in_order() {
+    let mut rng = Rng(0x2_7957_0006);
+    for _ in 0..500 {
+        let tol = [TOL, 0.5, 3.0][rng.below(3)];
+        let n = 1 + rng.below(40);
+        // Each item a few points, round a few spots, so that cells share items and items cells.
+        let mut points: Vec<(usize, Vec2)> = Vec::new();
+        for i in 0..n {
+            for _ in 0..1 + rng.below(4) {
+                let spot = [Vec2::ZERO, Vec2::new(tol, 0.0), Vec2::new(-tol, tol * 3.0), Vec2::new(tol * 40.0, -tol * 9.0)][rng.below(4)];
+                points.push((i, spot + Vec2::new(rng.range(-2.0, 2.0), rng.range(-2.0, 2.0)) * tol));
+            }
+        }
+        let grid = Near::new(tol, points.iter().copied()).unwrap_or_else(|| panic!("won't key at {tol}"));
+        for &(_, p) in &points {
+            let (x, y) = super::cell_of(p, grid.cell).unwrap_or_else(|| panic!("{p:?} won't key at {tol}"));
+            let mut want: Vec<usize> = Vec::new();
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    want.extend(grid.cells.get(&(x + dx, y + dy)).into_iter().flatten());
+                }
+            }
+            want.sort_unstable();
+            want.dedup();
+            let got: Vec<usize> = grid.around(p).into_iter().flatten().collect();
+            assert_eq!(got, want, "{p:?} at {tol}");
+        }
     }
 }
 

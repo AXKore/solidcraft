@@ -632,9 +632,9 @@ struct Near {
 }
 
 impl Near {
-    /// The grid of `points`, each an item and a point of its; `None` where `tol` is no positive
-    /// finite width, or a point won't take a cell number (not finite, or too far out): then scan
-    /// every item.
+    /// The grid of `points`, each an item and a point of its, by item in order (so each cell holds
+    /// its items in order, each once); `None` where `tol` is no positive finite width, or a point
+    /// won't take a cell number (not finite, or too far out): then scan every item.
     fn new(tol: f64, points: impl IntoIterator<Item = (usize, Vec2)>) -> Option<Near> {
         let cell = 2.0 * tol;
         if !(tol > 0.0 && cell.is_finite()) {
@@ -651,18 +651,32 @@ impl Near {
     }
 
     /// The items with a point in the 3 × 3 cells round `p`'s, in order, each once; `None` where
-    /// `p` won't take a cell number.
-    fn around(&self, p: Vec2) -> Option<Vec<usize>> {
+    /// `p` won't take a cell number. They come one at a time, merged from the nine cells' lists,
+    /// so a search that stops at the first item passing it goes no further through them, however
+    /// many items share those cells.
+    fn around(&self, p: Vec2) -> Option<impl Iterator<Item = usize> + '_> {
         let (x, y) = cell_of(p, self.cell)?;
-        let mut out: Vec<usize> = Vec::new();
+        let none: &[usize] = &[];
+        let mut lists = [none; 9];
+        let mut slots = lists.iter_mut();
         for dx in -1..=1 {
             for dy in -1..=1 {
-                out.extend(self.cells.get(&(x + dx, y + dy)).into_iter().flatten());
+                if let (Some(slot), Some(items)) = (slots.next(), self.cells.get(&(x + dx, y + dy))) {
+                    *slot = items.as_slice();
+                }
             }
         }
-        out.sort_unstable();
-        out.dedup();
-        Some(out)
+        Some(std::iter::from_fn(move || {
+            let next = lists.iter().filter_map(|items| items.first()).min().copied()?;
+            for items in &mut lists {
+                if let Some((&first, rest)) = items.split_first()
+                    && first == next
+                {
+                    *items = rest;
+                }
+            }
+            Some(next)
+        }))
     }
 }
 
@@ -678,7 +692,7 @@ fn cell_of(p: Vec2, cell: f64) -> Option<(i64, i64)> {
 /// else of them all.
 fn any_near(near: Option<&Near>, at: Option<Vec2>, n: usize, test: impl FnMut(usize) -> bool) -> bool {
     match near.zip(at).and_then(|(g, p)| g.around(p)) {
-        Some(found) => found.into_iter().any(test),
+        Some(mut found) => found.any(test),
         None => (0..n).any(test),
     }
 }
