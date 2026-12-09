@@ -899,20 +899,30 @@ pub fn face_bounding_box(k: &Kernel, brep: &Brep, face: FaceId, tight: bool) -> 
     crate::query::face::p1::calculate_bounding_box(k, brep, face, false)
 }
 
-/// The loose box of `face` ([`face_bounding_box`]) grown by the face's tolerance, and at least
-/// [`crate::geom::tol::ZONE_TOL_3D`], the zone tolerance the closest-point solve works to (not
-/// upstream). A point further than `r` from this box is further than `r` from the face by any
-/// distance [`closest_to_members`] measures to it, so the box can rule a face out of a nearest
-/// search.
+/// The loose box of `face` ([`face_bounding_box`]) grown by twice the largest tolerance of the
+/// face, its edges and its vertices, and at least [`crate::geom::tol::ZONE_TOL_3D`], the zone
+/// tolerance the closest-point solve works to (not upstream). A point further than `r` from this
+/// box is further than `r` from the face by any distance [`closest_to_members`] measures to it
+/// (the trimmed face, its edges and its vertices), so the box can rule a face out of a nearest
+/// search. The loose box of a face curved both ways is its surface's, grown by the face's
+/// tolerance alone, while an edge may lie off the surface by its own tolerance and a vertex off
+/// its edges by its own: twice the largest covers both, as
+/// [`crate::query::face::p1::proved_bounding_box`] grows its box.
 ///
 /// # Errors
 ///
-/// Those of [`face_bounding_box`]; [`SolidError::NotFound`] for a dangling id.
+/// Those of [`face_bounding_box`] and of reading the face's edges and vertices;
+/// [`SolidError::NotFound`] for a dangling id.
 pub fn face_reach_box(k: &Kernel, brep: &Brep, face: FaceId) -> Result<Extent3d> {
     let mut x = face_bounding_box(k, brep, face, false)?;
-    x.expand_absolute(
-        crate::topology::face::tolerance(brep, face)?.max(crate::geom::tol::ZONE_TOL_3D),
-    );
+    let mut tol = crate::topology::face::tolerance(brep, face)?;
+    for e in crate::topology::topology_traverser::face_edges(brep, face)? {
+        tol = tol.max(edge::tolerance(brep, e)?);
+    }
+    for v in crate::query::face::p2::face_vertices(brep, face, false, None)? {
+        tol = tol.max(crate::topology::vertex::tolerance(brep, v)?);
+    }
+    x.expand_absolute((2.0 * tol).max(crate::geom::tol::ZONE_TOL_3D));
     Ok(x)
 }
 
@@ -4341,5 +4351,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// (#28826) A face curved both ways is boxed by its surface grown by the face's tolerance
+    /// alone ([`face_bounding_box`]), but the solve also measures to its vertices, which may lie
+    /// off the surface by their own tolerance. A sphere's north pole moved 0.3 out, with that
+    /// tolerance: the surface's box leaves it out and would rule out a point 0.7 from it, which
+    /// the reach box keeps.
+    #[test]
+    fn face_reach_box_covers_a_vertex_off_the_surface_by_its_tolerance() {
+        let mut k = Kernel::default();
+        let id = BrepId::from_index(0);
+        let mut b =
+            crate::primitive::api_primitives::create_sphere(&mut k, Point3::ZERO, 2.0).unwrap();
+        let (f, v) = get_faces(&b)
+            .unwrap()
+            .into_iter()
+            .find_map(|f| {
+                crate::query::face::p2::face_vertices(&b, f, false, None)
+                    .unwrap()
+                    .into_iter()
+                    .find(|&v| crate::topology::vertex::point(&b, v).unwrap().z > 1.9)
+                    .map(|v| (f, v))
+            })
+            .unwrap();
+        let pole = Point3::new(0.0, 0.0, 2.3);
+        let vertex = b.vertex_mut(v).unwrap();
+        vertex.point = pole;
+        vertex.tolerance = 0.3;
+        let x = face_reach_box(&k, &b, f).unwrap();
+        // the box before #28826's review: the loose box grown by the face's tolerance alone
+        let mut surface_only = face_bounding_box(&k, &b, f, false).unwrap();
+        let face_tol = crate::topology::face::tolerance(&b, f).unwrap();
+        surface_only.expand_absolute(face_tol.max(crate::geom::tol::ZONE_TOL_3D));
+        assert!(x.contains_point(pole, 0.0), "{x:?}");
+        assert!(!surface_only.contains_point(pole, 0.0), "{surface_only:?}");
+        let p = Point3::new(0.0, 0.0, 3.0);
+        let d = closest_to_members(&mut k, &mut b, id, &[f], &[], Probe::Point(p)).unwrap();
+        let gap = |x: &Extent3d| x.min_distance(&Extent3d::from_point(p));
+        assert!(gap(&x) <= d.distance, "{x:?} {d:?}");
+        assert!(gap(&surface_only) > d.distance, "{surface_only:?} {d:?}");
     }
 }
