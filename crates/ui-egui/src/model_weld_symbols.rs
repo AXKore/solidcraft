@@ -180,7 +180,12 @@ pub(crate) fn drawn_rect(id: u64) -> Option<egui::Rect> {
 /// weld panel's drawing of the symbol from the elbow along the screen's x.
 pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     DRAWN.with(|d| d.borrow_mut().clear());
-    if app.session.doc.welds.is_empty() || crate::sketch_view::active_sketch(app).is_some() || !shown(app) {
+    if app.session.doc.welds.is_empty() {
+        // `worked` may not run for a design with no weld: the parts held for the last ones go here.
+        TIES.with(|c| c.borrow_mut().clear());
+        return;
+    }
+    if crate::sketch_view::active_sketch(app).is_some() || !shown(app) {
         return;
     }
     let t = Tokens::get();
