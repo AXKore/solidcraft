@@ -1934,7 +1934,7 @@ fn boxes(name: &str, n: usize, size: f64) -> Document {
 fn edit_first_box(doc: &mut Document, round: usize) {
     let id = doc.features[0].id;
     if let FeatureKind::Box { width, .. } = &mut doc.feature_mut(id).unwrap().kind {
-        let w = if round % 2 == 0 { "11" } else { "10" };
+        let w = if round.is_multiple_of(2) { "11" } else { "10" };
         *width = w.into();
     }
 }
