@@ -1157,9 +1157,10 @@ pub fn face_hits(k: &Kernel, b: &mut Brep, ray: Ray) -> Result<Vec<FaceHit>> {
 /// grows it ([`calculate_bounding_box`]): the face lies between its edges, which may lie off
 /// its plane by that much. That of any other face is its surface's certified box over the
 /// face's UV domain ([`Surface::certified_bounding_box`]), the domain the solves run over; a
-/// blend's is its net's, grown by the net's bound from the definition
-/// ([`crate::surface::procedural_blend::ProceduralBlend::calculate_bounding_box`]), by which
-/// the solves' own tree rules the line out.
+/// blend's is the box of its net's control points over that domain
+/// ([`crate::nurbs::b_spline_surface::BSplineSurface::piece_box`], whose hull holds the net
+/// there), grown by the net's certified bound from the definition, so it holds the true
+/// surface and not just the net.
 /// Only ever a saving: a face with no such box, or an empty one, is not ruled out.
 ///
 /// # Errors
@@ -1182,10 +1183,17 @@ fn ray_clear_of_face(k: &Kernel, b: &Brep, f: FaceId, ray: Ray, reach: f64) -> R
             return Ok(false);
         };
         match surface.kind() {
-            SurfaceKind::ProceduralBlend(blend) if blend.bound().is_finite() => {
-                let boxes = surface.calculate_bounding_box(k, &domain, [true, false, false], false);
-                qf1::probe(boxes)?.and_then(|boxes| boxes.normal_box)
-            }
+            // the net lies in the hull of its control points over the domain, and the
+            // definition (the true surface) within the bound of the net's point at the same
+            // parameters, so the control points' box grown by the bound holds the definition
+            SurfaceKind::ProceduralBlend(blend) if blend.bound().is_finite() => blend
+                .net()
+                .piece_box(&domain)
+                .filter(Extent3d::is_defined)
+                .map(|mut net_box| {
+                    net_box.expand_absolute(blend.bound());
+                    net_box
+                }),
             _ => qf1::probe(surface.certified_bounding_box(k, &domain))?.flatten(),
         }
     };
@@ -3495,23 +3503,9 @@ mod tests {
     /// z = 3 it is clear of it.
     #[test]
     fn a_ray_is_clear_of_a_blend_whose_net_it_passes() {
-        use crate::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
         let (mut k, blend) = crate::surface::extend::test_support::round_blend(1, true);
         assert!(blend.bound() < 1e-6, "{}", blend.bound());
-        let domain = blend.net().natural_uv_domain();
-        let unset = crate::geom::tol::USE_DEFAULT;
-        let mut b = crate::topology::brep::p3::new_brep(&mut k, unset, unset).unwrap();
-        let mut state = bp2::ArenaNotifyState::new(&b);
-        let mut env = state.env(None);
-        let mut marks = crate::topology::topology_traverser::Marks::default();
-        let this_face = |f| arena_identity(CacheObject::Face(f));
-        let mut fenv = FaceBuildEnv {
-            env: &mut env,
-            marks: &mut marks,
-            this_face: &this_face,
-        };
-        let face = create_face_from_surface(&mut k, &mut b, Some(blend.into()), &domain, &mut fenv)
-            .unwrap();
+        let (mut b, face) = blend_face(&mut k, blend);
         // whether the ray at `z` is clear of the face, and where it meets it
         let mut at = |z: f64| {
             let ray = Ray::new(Point3::new(5.0, -20.0, z), Vec3::new(0.0, 1.0, 0.0)).unwrap();
@@ -3527,6 +3521,53 @@ mod tests {
         assert!((hit.point.y - (2.0 - 3f64.sqrt())).abs() < 1e-6, "{hit:?}");
         assert_eq!(at(2.005), (false, Vec::new()));
         assert_eq!(at(3.0), (true, Vec::new()));
+    }
+
+    /// The skip box of a blend holds its definition, the true surface, and not just its net:
+    /// the blend above with its net moved 0.5 along x off the definition (a quarter cylinder
+    /// about y = z = 2 from x = 0 to 10) and its bound grown by as much. Down -z at y = 1, the
+    /// ray at x = 0.1 passes 0.4 clear of the net's box but meets the definition, 0.1 inside its
+    /// edge x = 0: it is not ruled out. At x = -3 it is.
+    #[test]
+    fn a_ray_near_the_edge_of_a_blend_off_its_net_is_not_ruled_out() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        let (mut k, mut blend) = crate::surface::extend::test_support::round_blend(1, true);
+        let shift = Axis2Placement::new(Point3::new(0.5, 0.0, 0.0), Vec3::X, Vec3::Y);
+        blend.net.transform(&shift, None).unwrap();
+        blend.def.bound += 0.5;
+        let (b, face) = blend_face(&mut k, blend);
+        let reach = brep_zone_tol_3d(&k, &b, SmallTopoType::NormalSize).max(CURVE_TOLERANCE);
+        // whether the ray at `x` is clear of the face
+        let clear_at = |x: f64| {
+            let ray = Ray::new(Point3::new(x, 1.0, 20.0), Vec3::new(0.0, 0.0, -1.0)).unwrap();
+            ray_clear_of_face(&k, &b, face, ray, reach).unwrap()
+        };
+        assert!(!clear_at(0.1));
+        assert!(clear_at(-3.0));
+    }
+
+    /// A B-rep of one face on `blend` over its net's whole domain.
+    fn blend_face(
+        k: &mut Kernel,
+        blend: crate::surface::procedural_blend::ProceduralBlend,
+    ) -> (Brep, FaceId) {
+        use crate::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
+        let domain = blend.net().natural_uv_domain();
+        let unset = crate::geom::tol::USE_DEFAULT;
+        let mut b = crate::topology::brep::p3::new_brep(k, unset, unset).unwrap();
+        let face = {
+            let mut state = bp2::ArenaNotifyState::new(&b);
+            let mut env = state.env(None);
+            let mut marks = crate::topology::topology_traverser::Marks::default();
+            let this_face = |f| arena_identity(CacheObject::Face(f));
+            let mut fenv = FaceBuildEnv {
+                env: &mut env,
+                marks: &mut marks,
+                this_face: &this_face,
+            };
+            create_face_from_surface(k, &mut b, Some(blend.into()), &domain, &mut fenv).unwrap()
+        };
+        (b, face)
     }
 
     /// A segment along the axis of the radius-5 cylinder about z from 0 to 20 is clear of its
