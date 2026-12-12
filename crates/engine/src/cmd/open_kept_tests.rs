@@ -40,7 +40,8 @@ fn with_stale_model(dir: &std::path::Path, name: &str, doc: &solidcraft_doc::Doc
 /// evaluates here only the features whose state the file left out. That model is still the other
 /// build's: it is never kept as this build's own. The next window's open takes the file's model
 /// again and rebuilds it beside the window, and a script's open evaluates the design with this
-/// build.
+/// build: compared with the file's model, the body that came out differently is kept as saved, as
+/// for any file another build saved, and Undo shows this build's.
 #[test]
 fn a_thinned_model_another_build_saved_is_never_kept_as_this_builds() {
     let dir = tempfile::tempdir().unwrap();
@@ -80,9 +81,13 @@ fn a_thinned_model_another_build_saved_is_never_kept_as_this_builds() {
     assert!(again.rechecking(), "the other build's model is rebuilt beside the window again");
     crate::wait_for_kept_designs();
 
-    // A script's open evaluates the design with this build.
+    // A script's open evaluates the design with this build and compares it with the file's model:
+    // the Block that came out differently is kept as saved, and Undo shows this build's.
     let mut scripted = Session::default();
     scripted.execute("doc.open", &json!({"path": path})).unwrap();
     assert!(scripted.model.recomputed > 0 && !scripted.rechecking());
+    let names: Vec<&str> = scripted.doc.features.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["Box1", "Fillet1", "Remove Block", "Block Saved Model"], "compared with the file's model, not taken as kept");
+    scripted.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(volumes(&scripted), volumes(&s), "this build's model, not the other build's");
 }
