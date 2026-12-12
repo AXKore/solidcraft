@@ -1466,8 +1466,8 @@ impl Dialog {
     }
 
     /// A component picked in the browser is not a body selection. A command that takes bodies,
-    /// Move/Copy included, still starts with that component's bodies. Measure keeps placed
-    /// components as occurrences.
+    /// Move/Copy included, still starts with that component's bodies. Measure keeps each
+    /// component as one occurrence item.
     fn take_component_bodies(app: &SolveApp, d: &mut Dialog) {
         if app.tree.picked_components.is_empty() {
             return;
@@ -1475,21 +1475,16 @@ impl Dialog {
         if matches!(d.kind, Kind::Measure { .. }) {
             let Some(inp) = d.inputs.first_mut() else { return };
             for &id in &app.tree.picked_components {
-                if id == 0 {
+                // One item each, however many bodies it holds: the design (the root component,
+                // which no placement holds) is the empty path, measured as all its bodies; any
+                // other component is measured at its first placement.
+                let path = app.session.doc.first_path(id);
+                if id != 0 && path.is_empty() {
                     continue;
                 }
-                if let Some(occ) = app.session.doc.occurrence_of(id) {
-                    let sel = Sel::Occurrence { path: vec![occ.id] };
-                    if !inp.items.contains(&sel) {
-                        inp.items.push(sel);
-                    }
-                } else {
-                    for name in crate::browser::bodies_of_component(app, id) {
-                        let body = Sel::Body { name };
-                        if !inp.items.contains(&body) {
-                            inp.items.push(body);
-                        }
-                    }
+                let sel = Sel::Occurrence { path };
+                if !inp.items.contains(&sel) {
+                    inp.items.push(sel);
                 }
             }
             return;

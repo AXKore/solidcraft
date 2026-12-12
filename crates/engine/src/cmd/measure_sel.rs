@@ -385,28 +385,21 @@ fn face_slot(b: &solidcraft_doc::ModelBody, m: &Mesh, shape: &Shape, pts: &[Vec3
 
 /// `sel` in the placed model `st`.
 fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<Item> {
-    let body_tris_and_volume = |body: &solidcraft_doc::ModelBody,
-                                definitions: &solidcraft_doc::ModelState|
-     -> Option<(Vec<[Vec3; 3]>, bool, Option<f64>)> {
+    // A body's triangles, whether it is closed, and its volume: the exact one, as the body list
+    // of `inspect.measure` gives it (#9086), not the display mesh's, which runs inside every
+    // curved face. A perforated sheet has no other volume (`None` when the kernel cannot measure
+    // it); any other body the kernel cannot measure keeps its mesh's, so it is still described.
+    let body_tris_and_volume = |body: &solidcraft_doc::ModelBody, definitions: &solidcraft_doc::ModelState| {
         let closed = body.is_closed();
         let m = body.mesh();
         let tris: Vec<[Vec3; 3]> = m.triangles.iter().filter_map(|t| m.tri(t)).collect();
-        let volume = if !closed {
-            None
-        } else {
-            let perforated = definitions.surface_sheets.iter().any(|sheet| sheet.body == body.definition_name() && !sheet.perforations.is_empty());
-            // The body's exact volume, as the body list of `inspect.measure` gives it (#9086), not
-            // the display mesh's, which runs inside every curved face. A perforated sheet has no
-            // other volume; any other body the kernel cannot measure keeps its mesh's, so a
-            // selection of it is still described.
-            let v = match super::inspect::measure_body(body, Some(definitions)) {
-                Ok(measured) => measured.volume,
-                Err(_) if !perforated => m.measure().volume,
-                Err(_) => return None,
-            };
-            Some(v)
+        let perforated = definitions.surface_sheets.iter().any(|sheet| sheet.body == body.definition_name() && !sheet.perforations.is_empty());
+        let volume = match super::inspect::measure_body(body, Some(definitions)) {
+            Ok(measured) => Some(measured.volume),
+            Err(_) if !perforated => Some(m.measure().volume),
+            Err(_) => None,
         };
-        Some((tris, closed, volume))
+        (tris, closed, volume)
     };
     match sel {
         Sel::Plane { name, feature } => {
@@ -538,23 +531,26 @@ fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<I
         Sel::Body { name } => {
             let body = st.body(name)?;
             let definitions = s.model.state();
-            let (tris, closed, volume) = body_tris_and_volume(body, &definitions)?;
+            let (tris, closed, v) = body_tris_and_volume(body, &definitions);
+            let v = v?;
             let exact = Some(Exact::Body { body: name.clone() });
             Some(Item {
                 geo: Geo::Tris(tris),
                 dir: None,
-                json: json!({"type": "body", "name": name, "closed": closed, "volume_mm3": volume}),
+                json: json!({"type": "body", "name": name, "closed": closed, "volume_mm3": closed.then_some(v)}),
                 shape: Shape::Other,
                 slot: None,
                 exact,
             })
         }
         Sel::Occurrence { path } => {
-            if path.is_empty() {
-                return None;
-            }
-            let placement = s.occurrence_placement(path).ok()?;
-            let names = s.occurrence_bodies(path, true).ok()?;
+            // The empty path is the design itself, the root component no placement holds: every
+            // body the world shows, added up as a placement's are.
+            let (label, names) = if path.is_empty() {
+                (s.doc.name.clone(), st.bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>())
+            } else {
+                (s.occurrence_placement(path).ok()?.name, s.occurrence_bodies(path, true).ok()?)
+            };
             let definitions = s.model.state();
             let mut tris = Vec::new();
             let mut body_count = 0usize;
@@ -566,16 +562,16 @@ fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<I
                     continue;
                 }
                 let Some(body) = st.body(&name) else { continue };
-                let (body_tris, body_closed, body_vol) = body_tris_and_volume(body, &definitions)?;
+                let (body_tris, body_closed, body_vol) = body_tris_and_volume(body, &definitions);
                 body_count += 1;
                 tris.extend(body_tris);
-                if body_closed {
-                    if let Some(v) = body_vol {
-                        volume += v;
-                        has_volume = true;
-                    }
-                } else {
+                if !body_closed {
                     all_closed = false;
+                } else if let Some(v) = body_vol {
+                    // A perforated sheet the kernel cannot measure adds no volume; the rest of
+                    // the placement is still measured.
+                    volume += v;
+                    has_volume = true;
                 }
             }
             if body_count == 0 || tris.is_empty() {
@@ -586,7 +582,7 @@ fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<I
                 dir: None,
                 json: json!({
                     "type": "occurrence",
-                    "name": placement.name,
+                    "name": label,
                     "closed": all_closed,
                     "body_count": body_count,
                     "volume_mm3": has_volume.then_some(volume),

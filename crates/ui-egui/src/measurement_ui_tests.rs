@@ -935,6 +935,44 @@ fn measure_preserves_preselected_component_and_body_and_keeps_viewport_face_pick
     assert!((result(&h)["items"][0]["volume_mm3"].as_f64().unwrap() - 1000.0).abs() < 1e-6);
 }
 
+#[test]
+fn measure_takes_a_preselected_component_as_one_item_whatever_its_body_count() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
+    // Three bodies in the design itself, the root component no placement holds: 1000 + 2000 + 3000 mm³.
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "R1"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 20, "height": 10, "corner": [20, 0, 0], "body_name": "R2", "operation": "new"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 30, "corner": [40, 0, 0], "body_name": "R3", "operation": "new"})).unwrap();
+    assert_eq!(h.app.session.world_state().unwrap().bodies.len(), 3);
+    h.frames(2);
+
+    // The design row picked in the Browser, then I: one item, its bodies added up.
+    h.app.tree.picked_components = vec![0];
+    h.call("ui.key", json!({"key": "I"}));
+    let d = h.app.dialog.as_ref().expect("Measure opens on I");
+    assert_eq!(d.inputs[0].items, vec![Sel::Occurrence { path: Vec::new() }]);
+    let r = result(&h);
+    assert_eq!(r["items"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!(r["items"][0]["body_count"], 3, "{r}");
+    assert!((r["items"][0]["volume_mm3"].as_f64().unwrap() - 6000.0).abs() < 1e-6, "{r}");
+
+    // A component placed inside another is measured through its placement path from the design.
+    h.call("ui.key", json!({"key": "Escape"}));
+    let outer = h.app.run("component.create", json!({"name": "Outer"})).unwrap();
+    let inner = h.app.run("component.create", json!({"name": "Inner", "parent": outer["component"]})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 40, 0], "body_name": "IB"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    let path = vec![outer["occurrence"].as_u64().unwrap(), inner["occurrence"].as_u64().unwrap()];
+    h.app.tree.picked_components = vec![inner["component"].as_u64().unwrap()];
+    h.call("ui.key", json!({"key": "I"}));
+    let d = h.app.dialog.as_ref().expect("Measure opens on I");
+    assert_eq!(d.inputs[0].items, vec![Sel::Occurrence { path }]);
+    let r = result(&h);
+    assert_eq!(r["items"][0]["body_count"], 1, "{r}");
+    assert!((r["items"][0]["volume_mm3"].as_f64().unwrap() - 1000.0).abs() < 1e-6, "{r}");
+}
+
 /// Optional full-size evidence of the spacing measurement's panel and view labels.
 fn spacing_evidence(h: &mut Harness, name: &str) {
     let Ok(dir) = std::env::var("SOLIDCRAFT_MEASURE_SPACING_EVIDENCE") else { return };

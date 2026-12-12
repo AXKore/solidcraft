@@ -3720,6 +3720,28 @@ fn measure_items_supports_occurrences_and_multibody_components() {
     assert!(s.execute("inspect.measure", &json!({"items": [sel_b]})).is_err());
 }
 
+#[test]
+fn measure_items_takes_the_design_as_one_item() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "R1"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 10, "corner": [20, 0, 0], "body_name": "R2", "operation": "new"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 30, "corner": [40, 0, 0], "body_name": "R3", "operation": "new"}));
+    let design = json!({"type": "occurrence", "path": []});
+
+    // The design (the empty placement path) is one item however many bodies it holds.
+    let one = run(&mut s, "inspect.measure", json!({"items": [design]}));
+    assert_eq!(one["items"].as_array().map(Vec::len), Some(1), "{one}");
+    assert_eq!(one["items"][0]["type"], "occurrence", "{one}");
+    assert_eq!(one["items"][0]["body_count"], 3, "{one}");
+    assert!((one["items"][0]["volume_mm3"].as_f64().unwrap() - 6000.0).abs() < 1e-6, "{one}");
+
+    // A hidden body is left out, as it is from a placement.
+    run(&mut s, "browser.visibility", json!({"items": ["R3"], "visible": false}));
+    let shown = run(&mut s, "inspect.measure", json!({"items": [design]}));
+    assert_eq!(shown["items"][0]["body_count"], 2, "{shown}");
+    assert!((shown["items"][0]["volume_mm3"].as_f64().unwrap() - 3000.0).abs() < 1e-6, "{shown}");
+}
+
 /// The one plane of the session's section (origin, normal).
 fn only_cut(s: &Session) -> (Vec3, Vec3) {
     let [c] = s.section[..] else { panic!("one section plane: {:?}", s.section) };
