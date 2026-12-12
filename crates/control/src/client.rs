@@ -439,9 +439,12 @@ impl Connection {
         reply
     }
 
+    /// Set on the socket the replies are read from. On Windows a cloned socket keeps its own
+    /// receive timeout, so setting it on the writer left every read at the [`READ_TIMEOUT`] taken
+    /// at connect time: a batch gave up after 300 s while the app went on running it.
     fn set_read_timeout(&self, t: Duration) {
-        if let Some((_, writer)) = &self.conn {
-            writer.set_read_timeout(Some(t)).ok();
+        if let Some((reader, _)) = &self.conn {
+            reader.get_ref().set_read_timeout(Some(t)).ok();
         }
     }
 
