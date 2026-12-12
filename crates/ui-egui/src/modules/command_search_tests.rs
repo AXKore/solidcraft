@@ -21,11 +21,15 @@ fn app() -> SolveApp {
     SolveApp::new(solidcraft_engine::Session::default(), Default::default())
 }
 
-/// The rows a window that never ranked before gives for `query`, after `setup`.
+/// The rows a window that never ranked before gives for `query`, after `setup`. Its ranking runs
+/// on this thread too: it is left out of the count, which is the tested window's.
 fn fresh(query: &str, setup: impl Fn(&mut SolveApp)) -> Vec<super::command_search::SearchMatch> {
+    let counted = rankings();
     let mut app = app();
     setup(&mut app);
-    search(&app, query)
+    let rows = search(&app, query);
+    RANKINGS.with(|n| n.set(counted));
+    rows
 }
 
 #[test]
