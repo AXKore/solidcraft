@@ -6981,6 +6981,7 @@ name = "solidcraft-kernel-solidcore"
 version = "0.62.0"
 dependencies = [
  "cad-geom",
+ "dhat",
  "log",
  "occt-capi",
  "proptest",
