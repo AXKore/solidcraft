@@ -11692,7 +11692,7 @@ fn benchmark_structure_read() {
     text.push_str("ENDSEC;");
     text.push_str(tail);
     let entities = lines.len() as u64 + copies * copied.len() as u64;
-    assert!(solidcraft_profile::COMPILED);
+    const { assert!(solidcraft_profile::COMPILED) };
     solidcraft_profile::set_enabled(true);
     let total =
         |report: &solidcraft_profile::Report, name: &str| report.rows.iter().find(|r| r.name == name).map_or(0.0, |r| r.total.as_secs_f64() * 1e3);
