@@ -208,6 +208,38 @@ fn a_short_read_timeout_ends_the_read_on_time() {
     assert!(started.elapsed() < Duration::from_millis(1200), "the read waited {:?}", started.elapsed());
 }
 
+/// On a patient connection (the Assistant's endpoint: the app holds every request up to its long
+/// wait, as a person may have to allow it) a request that outlasts the client's read timeout is
+/// still waited for, and its reply arrives: it is never "did not answer" while the app holds it.
+/// On any other connection the read timeout stays as it was.
+#[test]
+fn a_patient_connection_waits_for_the_app_past_the_read_timeout() {
+    for patient in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = channel::<ControlRequest>();
+        std::thread::spawn(move || {
+            for req in rx {
+                std::thread::sleep(Duration::from_millis(600));
+                let _ = req.reply.send(json!({"ok": true, "result": {"method": req.method}}));
+            }
+        });
+        let waits = ServerWaits { short: Duration::from_secs(5), long: Duration::from_secs(5), token: Duration::from_secs(5) };
+        let hub = Arc::new(Hub::new(Probe, || {}, 1 << 20).with_waits(waits));
+        let _stop = hub.listen_stoppable(listener, TOKEN.into(), tx, patient).unwrap();
+        let mut c = Connection::new(APP, &addr(port), Some(TOKEN));
+        let reply = c.exchange_with_timeout(Request::new("solid.slow", json!({})), true, Some(Duration::from_millis(150)));
+        if patient {
+            let reply = reply.unwrap_or_else(|e| panic!("patient: {e:?}"));
+            assert_eq!(reply["result"]["method"], json!("solid.slow"), "{reply}");
+        } else {
+            let e = reply.unwrap_err();
+            let CallError::Lost(m) = &e else { panic!("{e:?}") };
+            assert!(m.contains("did not answer"), "{m}");
+        }
+    }
+}
+
 /// A request the app says is still running is waited for through `control.pending`, on the same
 /// connection, and its own reply is the call's result.
 #[test]
