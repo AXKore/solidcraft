@@ -630,7 +630,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<StepImport> {
 
 /// The next `len` bytes of `rest`, borrowed from the same bytes, and `rest` moved past them.
 fn take<'a>(rest: &mut &'a [u8], len: u64) -> Result<&'a [u8]> {
-    let whole: &'a [u8] = *rest;
+    let whole: &'a [u8] = rest;
     let len = usize::try_from(len).ok().filter(|n| *n <= whole.len()).ok_or_else(|| invalid("cut short"))?;
     let (head, tail) = whole.split_at(len);
     *rest = tail;
