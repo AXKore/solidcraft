@@ -3685,8 +3685,9 @@ pub fn answer_permission(app: &mut SolveApp, index: usize, option: Option<&str>)
 
 /// The agent asks before running something of its own. The chat's own MCP tools are checked by
 /// SolidCraft's gate, so they're allowed here (no double question, see [`acp::is_bridge_tool`]);
-/// so is a read of a file or folder the user attached by path in this conversation or explicitly
-/// configured in Preferences → Assistant → Allowed Folders (`reads`, see [`acp::read_path`]), and
+/// so is a read of a file or folder the user attached by path in this conversation or (when
+/// `ai_permissions` is not locked by organization policy) explicitly configured in
+/// Preferences → Assistant → Allowed Folders (`reads`, see [`acp::read_path`]), and
 /// Claude Code writing its plan in its plan folder (`writes`, see [`is_plan_file`]) or reading it
 /// back. Claude Code's read and write tools are on only for these: any other read or write of
 /// Claude Code's is declined without asking, whatever the mode or a remembered answer. A question
@@ -3715,8 +3716,9 @@ fn in_allowed_folders(path: &std::path::Path, allowed: &[String]) -> bool {
 fn on_permission_on(chat: &mut AgentChat, question: Question, preferences: &crate::prefs::Prefs, policy: &crate::policy::Policy, claude: bool) {
     let Question { key, title, kind, options, reads, writes, plan, claude_tool } = question;
     let agent = chat.running_id.clone();
+    let locked = policy.locks("ai_permissions");
     let attached = reads.as_deref().is_some_and(|path| chat.attached_by_path(path));
-    let allowed_folder = !attached && reads.as_deref().is_some_and(|path| in_allowed_folders(path, &preferences.agent_allowed_paths));
+    let allowed_folder = !locked && !attached && reads.as_deref().is_some_and(|path| in_allowed_folders(path, &preferences.agent_allowed_paths));
     // Only Claude Code's plan is its own to write and read back; another agent's follow the mode.
     let plans = chat.plans.as_deref().filter(|_| claude);
     let plan_file = writes.as_deref().zip(plans).is_some_and(|(path, plans)| is_plan_file(plans, path));
@@ -3740,7 +3742,6 @@ fn on_permission_on(chat: &mut AgentChat, question: Question, preferences: &crat
         chat.push(Item::Notice { text: tr!("ui.ai_declined_write", title = &title), error: false });
         return;
     }
-    let locked = policy.locks("ai_permissions");
     let mode = if locked { preferences.ai_permissions } else { agents::mode_for(preferences, &agent) };
     let remembered = !locked && agents::always_allowed(preferences, &agent, &title);
     let why = if plan.is_some() {

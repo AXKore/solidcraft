@@ -1598,13 +1598,22 @@ fn claude_code_reads_files_in_allowed_folders() {
     on_permission(&mut app, write_q);
     assert!(declined(7), "writes remain blocked even inside allowed folders");
 
-    // Allowed folders persist across New chat, and removing the folder immediately revokes access.
+    // Allowed folders persist across New chat, are ignored while organization policy locks
+    // `ai_permissions`, and removing the folder immediately revokes access.
     new_chat(&mut app);
     on_permission(&mut app, question(8, format!("Read {}", part_note.display()), Some("read"), opts(), Some(&part_note)));
     assert_eq!(answer(8).as_deref(), Some("permission: 8 Some(\"allow\")"), "allowed folder persists after New chat");
+    for mode in ["ask", "all"] {
+        app.policy = crate::policy::Policy::from_json(&format!(r#"{{"AiPermissions": "{mode}"}}"#));
+        crate::policy::enforce(&mut app);
+        let key = if mode == "ask" { 9 } else { 10 };
+        on_permission(&mut app, question(key, format!("Read {}", part_note.display()), Some("read"), opts(), Some(&part_note)));
+        assert!(declined(key), "allowed folder ignored when AiPermissions policy locks ai_permissions ({mode})");
+    }
+    app.policy = crate::policy::Policy::default();
     app.preferences.agent_allowed_paths.clear();
-    on_permission(&mut app, question(9, format!("Read {}", part_note.display()), Some("read"), opts(), Some(&part_note)));
-    assert!(declined(9), "removing folder from Preferences revokes read access");
+    on_permission(&mut app, question(11, format!("Read {}", part_note.display()), Some("read"), opts(), Some(&part_note)));
+    assert!(declined(11), "removing folder from Preferences revokes read access");
 
     let _ = std::fs::remove_dir_all(&d);
 }
