@@ -965,8 +965,13 @@ impl Queue {
             let mut heavy: Vec<(usize, u64, u64)> = Vec::new();
             for (&(idx, item), weight) in distinct.iter().zip(weighed) {
                 // `Some(None)`: the read was stopped before this part was weighed. `None`: its
-                // weighing panicked, and it is scheduled as the lightest.
-                let Some(weight) = weight.unwrap_or(Some(0)) else { return };
+                // weighing panicked under the threads' guard, so it is weighed again here, where
+                // the panic reaches the reader as it did when every part was weighed here.
+                let weight = match weight {
+                    Some(Some(weight)) => weight,
+                    Some(None) => return,
+                    None => item_weight(ex, item),
+                };
                 self.weights.insert(item, weight);
                 heavy.push((idx, item, weight));
             }
