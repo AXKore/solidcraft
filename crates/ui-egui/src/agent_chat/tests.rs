@@ -3598,9 +3598,12 @@ struct SimulatedWindow {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl SimulatedWindow {
+    /// The window paints its first frame at once, as one does when it opens: egui calls the
+    /// callback only for a repaint sooner than the one it holds until a frame runs, and what was
+    /// asked of `ctx` before the window had no callback to reach.
     fn new(ctx: &egui::Context) -> Self {
         let now = Arc::new(std::sync::Mutex::new(0.0));
-        let due = Arc::new(std::sync::Mutex::new(None::<f64>));
+        let due = Arc::new(std::sync::Mutex::new(Some(0.0)));
         let (clock, next) = (now.clone(), due.clone());
         ctx.set_request_repaint_callback(move |info| {
             if info.viewport_id == egui::ViewportId::ROOT {
