@@ -1245,9 +1245,11 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> Option<Result<(), String
         return match reused {
             Ok(None) => None,
             Ok(Some(idx)) => {
-                if let Some(tab_id) = crate::documents::tab_id_at_index(app, idx) {
+                let tab_id = crate::documents::tab_id_at_index(app, idx);
+                if let Some(tab_id) = tab_id {
                     crate::agent_chat::retarget_dedicated_turn(app, request.chat_turn.as_ref(), tab_id);
                 }
+                let idx = tab_id.and_then(|id| app.docs.tab_index(id)).unwrap_or(idx);
                 let sessions = crate::documents::open_sessions(app);
                 if let Some(s) = sessions.get(idx) {
                     request.answer(Ok(json!({"path": request.path, "features": s.doc.features.len(),

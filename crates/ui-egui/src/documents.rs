@@ -3476,6 +3476,7 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
         } else {
             crate::agent_chat::rebind_turn_to_background_tab(app, tab_id);
         }
+        let at = app.docs.tab_index(tab_id).unwrap_or(at);
         let sessions = open_sessions(app);
         let s = &sessions[at];
         // Not shown: the reply says so, so the next refused command is no surprise.
