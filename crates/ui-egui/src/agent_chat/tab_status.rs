@@ -47,9 +47,18 @@ pub(crate) fn tab_status(chat: &AgentChat) -> Option<TabStatus> {
     tab_status_for(chat.state(), chat.waiting(), chat.stopped, failed, chat.unread_done)
 }
 
+/// The conversation whose status the shown tab shows: the one in the panel, or the other one of a tab
+/// with a dedicated assistant (Main, or the dedicated one) when that is more urgent.
+fn shown_tab_chat(app: &SolveApp) -> &AgentChat {
+    let docs = &app.docs;
+    let hidden = if docs.viewing_dedicated { docs.shared_agent_chat.as_deref() } else { docs.active_tab_dedicated_chat.as_deref() };
+    hidden.filter(|chat| docs.active_dedicated_chat && urgency(tab_status(chat)) < urgency(tab_status(&app.agent_chat))).unwrap_or(&app.agent_chat)
+}
+
 /// The status of each open tab, indexed like the tabs. All `None` with the Assistant off. With one
-/// conversation shared across tabs (`agent_shared_session`) it belongs to the shown tab: the others
-/// show nothing, so the mark is not repeated.
+/// conversation shared across tabs (`agent_shared_session`) Main belongs to the shown tab, so its mark
+/// is not repeated; each tab with a dedicated assistant shows that one's. The shown tab may have
+/// both: the more urgent shows.
 pub(crate) fn tab_statuses(app: &SolveApp) -> Vec<Option<TabStatus>> {
     let count = app.docs.count();
     if !shown(app) {
@@ -59,11 +68,9 @@ pub(crate) fn tab_statuses(app: &SolveApp) -> Vec<Option<TabStatus>> {
     (0..count)
         .map(|index| {
             if index == app.docs.active {
-                tab_status(&app.agent_chat)
-            } else if shared {
-                None
+                tab_status(shown_tab_chat(app))
             } else {
-                app.docs.slot(index).and_then(|slot| tab_status(&slot.agent_chat))
+                app.docs.slot(index).filter(|slot| !shared || slot.dedicated_chat).and_then(|slot| tab_status(&slot.agent_chat))
             }
         })
         .collect()
@@ -126,7 +133,7 @@ pub(crate) fn assistant_overview(app: &SolveApp) -> AssistantOverview {
             continue;
         }
         let (session, chat) = if active {
-            (&app.session, &app.agent_chat)
+            (&app.session, shown_tab_chat(app))
         } else if let Some(slot) = app.docs.slot(index) {
             (&slot.session, &slot.agent_chat)
         } else {

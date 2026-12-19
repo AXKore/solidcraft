@@ -12338,6 +12338,46 @@ fn dedicated_assistant_shared_descendant_is_write_refused_for_both_owners() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// With one chat kept across tabs, every tab with a dedicated assistant shows that one's status, shown
+/// or behind, and the shown tab the more urgent of its two; a tab with none shows nothing.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn tabs_show_their_dedicated_assistants_status_in_shared_mode() {
+    use super::tab_status::{TabStatus, assistant_overview, tab_statuses};
+    let (mut app, _main_script, _ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    app.agent_chat.state = Some(State::Ready);
+    for _ in 0..2 {
+        crate::documents::open_tab_behind(&mut app, solidcraft_engine::Session::default()).unwrap();
+    }
+    let slot = app.docs.slot_mut(1).unwrap();
+    slot.dedicated_chat = true;
+    slot.agent_chat.dedicated = true;
+    slot.agent_chat.state = Some(State::Busy);
+    // Not a dedicated assistant's: a conversation left from before the tabs shared one.
+    app.docs.slot_mut(2).unwrap().agent_chat.state = Some(State::Busy);
+    assert_eq!(tab_statuses(&app), [None, Some(TabStatus::Working), None]);
+    let overview = assistant_overview(&app);
+    assert!(overview.background_active);
+    assert_eq!((overview.busy_tabs, overview.entries[0].index), (1, 1));
+
+    // The shown tab: its dedicated assistant works while the panel shows Main, and the reverse.
+    open_dedicated_chat(&mut app, None);
+    app.agent_chat.state = Some(State::Busy);
+    switch_chat_view(&mut app, false);
+    assert_eq!(tab_statuses(&app), [Some(TabStatus::Working), Some(TabStatus::Working), None]);
+    app.agent_chat.state = Some(State::Busy);
+    app.docs.active_tab_dedicated_chat.as_deref_mut().unwrap().state = Some(State::Ready);
+    switch_chat_view(&mut app, true);
+    assert_eq!(tab_statuses(&app)[0], Some(TabStatus::Working), "Main, behind the dedicated one shown");
+
+    // Another tab shown: the dedicated assistant left behind keeps its mark.
+    app.agent_chat.state = Some(State::Failed);
+    crate::documents::switch(&mut app, 2);
+    let after = tab_statuses(&app);
+    assert_eq!((after[0], after[1]), (Some(TabStatus::Error), Some(TabStatus::Working)));
+}
+
 /// Clicking `+ Dedicated` is cleanly refused when the active tab already lies inside another
 /// active dedicated assistant's subtree OR when the active tab's linked subtree already contains
 /// another dedicated tab (#25499).
