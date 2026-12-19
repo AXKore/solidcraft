@@ -3009,7 +3009,7 @@ mod tests {
         let closed = close(&mut app, AssistantClose { document: doc("Behind") }).unwrap();
         assert_eq!((&closed["closed"], &closed["stopped"]), (&json!(true), &json!(true)), "{closed}");
         assert!(!app.docs.slot_mut(1).unwrap().dedicated_chat && behind(&mut app).backend.is_none());
-        assert_eq!(behind_probe.calls(), ["prompt: work"], "nothing more was sent to it");
+        assert_eq!(behind_probe.calls(), ["prompt: work", "cancel"], "the turn was stopped and nothing more was sent");
         assert!(app.docs.active_dedicated_chat, "the shown tab keeps its own");
         let idle = close(&mut app, AssistantClose { document: None }).unwrap();
         assert_eq!((&idle["closed"], &idle["stopped"]), (&json!(true), &json!(false)), "{idle}");
