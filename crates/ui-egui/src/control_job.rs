@@ -2420,6 +2420,68 @@ impl SolveApp {
         if !any_active {
             return;
         }
+        let mut need_repaint = false;
+        let mut need_poll_repaint = false;
+        let mut check_idle_release = false;
+        let mut ready_tabs: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+        {
+            let SolveApp { docs, preferences, plugins, .. } = self;
+            for slot in docs.background_mut() {
+                if !slot.jobs.chat_jobs.answering.is_empty() {
+                    let mut i = 0;
+                    while i < slot.jobs.chat_jobs.answering.len() {
+                        if slot.jobs.chat_jobs.answering.get(i).is_some_and(|job| job.req.refuse_cancelled_chat()) {
+                            slot.jobs.chat_jobs.answering.remove(i);
+                            check_idle_release = true;
+                            continue;
+                        }
+                        let cancelled = slot.jobs.chat_jobs.answering.get(i).is_some_and(|j| j.req.ticket.is_cancelled());
+                        match slot.jobs.chat_jobs.answering.get(i).and_then(ControlJob::poll).or_else(|| cancelled.then_some(None)) {
+                            Some(reply) => {
+                                let job = slot.jobs.chat_jobs.answering.remove(i);
+                                answered_on(&mut slot.session, &mut plugins.inspection_versions, preferences, job, reply);
+                                need_repaint = true;
+                                check_idle_release = true;
+                            }
+                            None => i += 1,
+                        }
+                    }
+                    if !slot.jobs.chat_jobs.answering.is_empty() {
+                        need_poll_repaint = true;
+                    }
+                }
+                let Some(job) = &slot.jobs.chat_jobs.job else { continue };
+                if job.req.refuse_cancelled_chat() || crate::agent_chat::refuse_stale_review(&mut slot.session, &job.req) {
+                    slot.jobs.chat_jobs.job = None;
+                    check_idle_release = true;
+                    continue;
+                }
+                let left = matches!(&job.work, Work::Ahead { doc, .. } if !shows_design(&slot.session, doc));
+                if left {
+                    if let Some(job) = slot.jobs.chat_jobs.job.take() {
+                        let _ = job.req.reply.send(design_replaced(&job.label));
+                        check_idle_release = true;
+                    }
+                    continue;
+                }
+                if job.poll().is_none() && !job.req.ticket.is_cancelled() {
+                    need_poll_repaint = true;
+                    continue;
+                }
+                ready_tabs.insert(slot.tab);
+            }
+        }
+        if ready_tabs.is_empty() {
+            if check_idle_release {
+                crate::documents::release_idle_background_forms(self);
+            }
+            if need_repaint {
+                ctx.request_repaint();
+            } else if need_poll_repaint {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            return;
+        }
         let (open_documents, shown_document_id, open_paths) = self.snapshot_background_docs();
         let viewport_dark = self.viewport_dark();
         let show_grid = self.ui.show_grid;
@@ -2428,26 +2490,27 @@ impl SolveApp {
         let custom_titlebar = self.custom_titlebar;
         let persist_design_present = self.services.persist_design.is_some();
         let start_page = self.home.open;
-        let mut need_repaint = false;
-        let mut need_poll_repaint = false;
-        let lock_info = crate::agent_chat::background_lock_info(self);
         // Recheck linked-hierarchy reservations immediately before applying any finished
         // background worker result so an interactive hold (e.g. a parent sketch) opened after
         // admission prevents the worker result from committing.
         let mut reserved_before_apply: std::collections::BTreeMap<u64, String> = std::collections::BTreeMap::new();
+        let mut need_lock_info = false;
         for idx in 0..self.docs.count() {
             if idx == self.docs.active {
                 continue;
             }
             let Some(slot) = self.docs.slot(idx) else { continue };
+            if !ready_tabs.contains(&slot.tab) {
+                continue;
+            }
             let Some(job) = slot.jobs.chat_jobs.job.as_ref() else { continue };
-            if !is_read_only_call(&job.req.method, &job.req.params)
-                && let Some(reason) = crate::documents::linked_hierarchy_reserved(self, slot.tab, job.req.chat_turn.as_ref())
-            {
+            let mutating = !is_read_only_call(&job.req.method, &job.req.params);
+            need_lock_info |= mutating || matches!(job.work, Work::Plugin { .. });
+            if mutating && let Some(reason) = crate::documents::linked_hierarchy_reserved(self, slot.tab, job.req.chat_turn.as_ref()) {
                 reserved_before_apply.insert(slot.tab, reason);
             }
         }
-        let mut check_idle_release = false;
+        let lock_info = need_lock_info.then(|| crate::agent_chat::background_lock_info(self));
         let (saved_events, saved_recent_paths, revoked_plugins) = {
             let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, frame_watch, .. } = self;
             let active_dedicated = docs.active_dedicated_chat;
@@ -2477,52 +2540,13 @@ impl SolveApp {
                 start_page,
                 open_paths,
                 inspection_versions: &mut plugins.inspection_versions,
-                lock_info,
                 saved_events: Vec::new(),
                 saved_recent_paths: Vec::new(),
                 revoked_plugins: Vec::new(),
                 read_answers: None,
             };
             for slot in background_slots {
-                if !slot.jobs.chat_jobs.answering.is_empty() {
-                    let mut i = 0;
-                    while i < slot.jobs.chat_jobs.answering.len() {
-                        if slot.jobs.chat_jobs.answering.get(i).is_some_and(|job| job.req.refuse_cancelled_chat()) {
-                            slot.jobs.chat_jobs.answering.remove(i);
-                            check_idle_release = true;
-                            continue;
-                        }
-                        let cancelled = slot.jobs.chat_jobs.answering.get(i).is_some_and(|j| j.req.ticket.is_cancelled());
-                        match slot.jobs.chat_jobs.answering.get(i).and_then(ControlJob::poll).or_else(|| cancelled.then_some(None)) {
-                            Some(reply) => {
-                                let job = slot.jobs.chat_jobs.answering.remove(i);
-                                answered_on(&mut slot.session, bg.inspection_versions, bg.preferences, job, reply);
-                                need_repaint = true;
-                                check_idle_release = true;
-                            }
-                            None => i += 1,
-                        }
-                    }
-                    if !slot.jobs.chat_jobs.answering.is_empty() {
-                        need_poll_repaint = true;
-                    }
-                }
-                let Some(job) = &slot.jobs.chat_jobs.job else { continue };
-                if job.req.refuse_cancelled_chat() || crate::agent_chat::refuse_stale_review(&mut slot.session, &job.req) {
-                    slot.jobs.chat_jobs.job = None;
-                    check_idle_release = true;
-                    continue;
-                }
-                let left = matches!(&job.work, Work::Ahead { doc, .. } if !shows_design(&slot.session, doc));
-                if left {
-                    if let Some(job) = slot.jobs.chat_jobs.job.take() {
-                        let _ = job.req.reply.send(design_replaced(&job.label));
-                        check_idle_release = true;
-                    }
-                    continue;
-                }
-                if job.poll().is_none() && !job.req.ticket.is_cancelled() {
-                    need_poll_repaint = true;
+                if !ready_tabs.contains(&slot.tab) {
                     continue;
                 }
                 let Some(job) = slot.jobs.chat_jobs.job.take() else { continue };
@@ -2545,7 +2569,9 @@ impl SolveApp {
                     }
                     // A Dedicated assistant may have locked this tab while the plugin ran: its
                     // commands are refused here as any other write is.
-                    if let Some(error) = crate::agent_chat::check_background_slot_lock(&bg.lock_info, slot, from_main) {
+                    if let Some(info) = lock_info.as_ref()
+                        && let Some(error) = crate::agent_chat::check_background_slot_lock(info, slot, from_main)
+                    {
                         let _ = job.req.reply.send(json!({"ok": false, "error": error}));
                         continue;
                     }
@@ -2652,7 +2678,9 @@ impl SolveApp {
                         let _ = job.req.reply.send(json!({"ok": false, "error": reason}));
                         continue;
                     }
-                    if let Some(error) = crate::agent_chat::check_background_slot_lock(&bg.lock_info, slot, from_main) {
+                    if let Some(info) = lock_info.as_ref()
+                        && let Some(error) = crate::agent_chat::check_background_slot_lock(info, slot, from_main)
+                    {
                         let _ = job.req.reply.send(json!({"ok": false, "error": error}));
                         continue;
                     }
@@ -2761,7 +2789,6 @@ impl SolveApp {
                 start_page,
                 open_paths,
                 inspection_versions: &mut plugins.inspection_versions,
-                lock_info,
                 saved_events: Vec::new(),
                 saved_recent_paths: Vec::new(),
                 revoked_plugins: Vec::new(),
@@ -2829,7 +2856,7 @@ impl SolveApp {
                         .and_then(|c| c.active_turn())
                         .is_some_and(|t| req.chat_turn.as_ref().is_some_and(|rt| Arc::ptr_eq(&t, rt)));
                     if !is_read_only_call(&req.method, &req.params)
-                        && let Some(error) = crate::agent_chat::check_background_slot_lock(&bg.lock_info, slot, from_main)
+                        && let Some(error) = crate::agent_chat::check_background_slot_lock(&lock_info, slot, from_main)
                     {
                         let _ = req.reply.send(json!({"ok": false, "error": error}));
                         continue;
@@ -2894,7 +2921,6 @@ impl SolveApp {
         let apply_off_thread = self.apply_off_thread;
         #[cfg(test)]
         let apply_gate = self.apply_gate.clone();
-        let lock_info = crate::agent_chat::background_lock_info(self);
         let (saved_events, saved_recent_paths, revoked_plugins) = {
             let SolveApp { docs, preferences, policy, keymap, help, plugins, .. } = self;
             let Some(slot) = docs.slot_for_tab_mut(tab_id) else {
@@ -2929,7 +2955,6 @@ impl SolveApp {
                 start_page,
                 open_paths,
                 inspection_versions: &mut plugins.inspection_versions,
-                lock_info,
                 saved_events: Vec::new(),
                 saved_recent_paths: Vec::new(),
                 revoked_plugins: Vec::new(),
