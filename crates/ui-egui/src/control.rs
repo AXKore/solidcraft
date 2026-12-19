@@ -370,11 +370,16 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
     let was_empty = fit_command && !shows_only && history_may_fit && app.session.world_state().is_ok_and(|world| world.bodies.is_empty());
     app.docs.camera_recalled = false;
     let r = app.run(id, params);
-    // Update Links may observe external edits to unopen linked descendants, and in a part edited
-    // in place it reads the assembly around it too, as its button does.
-    if r.is_ok() && is_command(Some(id), "component.update_links") {
+    // Link/file mutations may observe or write external edits to unopen linked designs, and Update
+    // Links in a part edited in place reads the assembly around it too, as its button does.
+    if r.is_ok()
+        && (is_command(Some(id), "component.update_links")
+            || is_command(Some(id), "file.move")
+            || is_command(Some(id), "file.trash")
+            || is_command(Some(id), "assembly.propagate"))
+    {
         crate::agent_chat::invalidate_dedicated_lock_cache(app);
-        if app.edit_in_place.active.is_some() {
+        if is_command(Some(id), "component.update_links") && app.edit_in_place.active.is_some() {
             crate::edit_in_place::refresh(app);
         }
     }
@@ -2636,6 +2641,7 @@ pub(crate) struct BackgroundContext<'a> {
     pub(crate) saved_events: Vec<BackgroundSavedEvent>,
     pub(crate) saved_recent_paths: Vec<String>,
     pub(crate) revoked_plugins: Vec<String>,
+    pub(crate) invalidate_dedicated_lock_cache: bool,
     /// While an agent's batch runs on this tab: the answers of the readings it starts with,
     /// computed ahead on a copy ([`crate::control_job::ReadAnswers`]), which those steps take
     /// rather than computing them on the window thread.
@@ -2994,6 +3000,9 @@ fn execute_background(
                 if let Some(path) = session.path.clone() {
                     bg.saved_recent_paths.push(path);
                 }
+            }
+            if matches!(id, "component.update_links" | "file.move" | "file.trash" | "assembly.propagate") {
+                bg.invalidate_dedicated_lock_cache = true;
             }
             if id == "view.fit" {
                 fit_background_camera(session, cam, bg.view_fov);

@@ -14603,3 +14603,109 @@ fn idle_poll_background_chats_skips_lock_context_when_tools_rx_empty() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dedicated_lock_cache_isolates_vfs_scope_and_network_policy() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-ded-vfs-scope-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let design_dir = dir.join("designs");
+    let other_dir = dir.join("other");
+    std::fs::create_dir_all(&design_dir).unwrap();
+    std::fs::create_dir_all(&other_dir).unwrap();
+
+    let grand_path = design_dir.join("grand.solidcraft");
+    let sub_path = design_dir.join("unopen_sub.solidcraft");
+
+    let mut grand = solidcraft_engine::Session::default();
+    grand.doc_mut().name = "GrandPart".into();
+    grand.execute("solid.box", &boxed(0.0)["params"]).unwrap();
+    grand.execute("file.save_as", &json!({"path": grand_path})).unwrap();
+
+    let mut sub = solidcraft_engine::Session::default();
+    sub.doc_mut().name = "UnopenSub".into();
+    sub.execute("component.insert_design", &json!({"path": grand_path})).unwrap();
+    sub.execute("file.save_as", &json!({"path": sub_path})).unwrap();
+
+    let (mut app, _script, _ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    app.session.doc_mut().name = "MainTab".into();
+
+    let mut top = solidcraft_engine::Session::default();
+    top.doc_mut().name = "TopAsm".into();
+    top.execute("component.insert_design", &json!({"path": sub_path})).unwrap();
+    crate::documents::open_tab(&mut app, top).unwrap();
+    open_dedicated_chat(&mut app, None);
+    crate::documents::switch(&mut app, 0);
+
+    invalidate_dedicated_lock_cache(&app);
+    reset_dedicated_lock_cache_stats(&app);
+
+    // Narrow scope excluding `design_dir`: cannot read unopen `unopen_sub.solidcraft` on disk.
+    let narrow = solidcraft_engine::io::vfs::PathScope::new([other_dir.clone()]);
+    let scoped_paths = solidcraft_engine::io::vfs::scoped(Some(narrow), || dedicated_locked_paths(&app));
+    assert!(
+        !scoped_paths.iter().any(|p| crate::documents::same_path(p, &grand_path.to_string_lossy())),
+        "narrow scope must not discover GrandPart through out-of-scope UnopenSub"
+    );
+    assert_eq!(dedicated_lock_cache_stats(&app), (1, 0));
+
+    // Unconfined lookup immediately afterward must NOT reuse the narrow-scope snapshot.
+    let unconfined_paths = dedicated_locked_paths(&app);
+    assert!(
+        unconfined_paths.iter().any(|p| crate::documents::same_path(p, &grand_path.to_string_lossy())),
+        "unconfined lookup must rebuild and discover GrandPart"
+    );
+    assert_eq!(dedicated_lock_cache_stats(&app), (2, 1));
+
+    // Repeating unconfined lookup hits cache.
+    let _ = background_lock_info(&app);
+    assert_eq!(dedicated_lock_cache_stats(&app), (2, 1));
+
+    // Running under `allowing_hosts` must miss the cached snapshot (distinct `allowed_hosts`),
+    // while still reusing the unchanged `(len, modified)` disk-link cache.
+    solidcraft_engine::io::vfs::allowing_hosts(&["example-host.local".to_string()], || {
+        let _ = background_lock_info(&app);
+    });
+    assert_eq!(dedicated_lock_cache_stats(&app), (3, 1));
+
+    // Exiting `allowing_hosts` restores the empty-hosts snapshot without re-reading unchanged disk files.
+    let _ = background_lock_info(&app);
+    assert_eq!(dedicated_lock_cache_stats(&app), (4, 1));
+
+    // Verify `DedicatedLockSnapshot::matches_app` rejects a changed `NetworkPolicy`.
+    let snap = cached_dedicated_snapshot(&app);
+    let current_scope = solidcraft_engine::io::vfs::current_scope();
+    let current_hosts = solidcraft_engine::io::vfs::current_allowed_hosts();
+    let current_policy = solidcraft_engine::io::vfs::network_policy();
+    assert!(snap.matches_app(&app, &current_scope, &current_policy, &current_hosts));
+    let other_policy = solidcraft_engine::io::vfs::NetworkPolicy { allow_all: !current_policy.allow_all, hosts: vec!["other.local".into()] };
+    assert!(!snap.matches_app(&app, &current_scope, &other_policy, &current_hosts));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pump_tools_does_not_drop_requests_when_target_tab_slot_missing() {
+    for (shared, dedicated) in [(true, false), (true, true), (false, false)] {
+        let (mut app, _script, ctx) = app_with_script();
+        app.preferences.agent_shared_session = shared;
+        app.agent_chat.dedicated = dedicated;
+        send(&mut app, &ctx, "work on missing tab".into());
+        if let Some(turn) = app.agent_chat.turn.as_mut() {
+            turn.target_tab = Some(999_999);
+        }
+        let (tx, rx) = channel();
+        app.agent_chat.tools_rx = Some(rx);
+        let (req, _reply) = ControlRequest::new("document.revision", json!({}));
+        tx.send(req).unwrap();
+
+        pump_tools(&mut app);
+
+        let rx = app.agent_chat.tools_rx.as_ref().expect("tools_rx remains attached");
+        assert!(
+            rx.try_recv().is_ok(),
+            "pump_tools must not drain/drop queued request when target slot is missing (shared={shared}, dedicated={dedicated})"
+        );
+    }
+}

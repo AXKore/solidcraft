@@ -3050,6 +3050,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     }
                     app.big_operation = true;
                     if request.kind == Kind::UpdateLinks {
+                        crate::agent_chat::invalidate_dedicated_lock_cache(app);
                         crate::linked_source::read_again(app, &request.options, &made.result);
                         if app.edit_in_place.active.is_some() {
                             crate::edit_in_place::refresh(app);

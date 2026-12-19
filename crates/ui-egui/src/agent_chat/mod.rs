@@ -5320,7 +5320,7 @@ impl PathIdentityCache {
 #[derive(Clone, PartialEq, Eq)]
 struct DiskFileStamp {
     len: u64,
-    modified: Option<std::time::SystemTime>,
+    modified: std::time::SystemTime,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -5335,7 +5335,7 @@ struct CachedDiskLinks {
 struct DedicatedDiskLinkCache {
     #[cfg(not(target_arch = "wasm32"))]
     entries: HashMap<std::path::PathBuf, CachedDiskLinks>,
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     disk_reads: usize,
 }
 
@@ -5351,7 +5351,10 @@ impl DedicatedDiskLinkCache {
         root_path: Option<&str>,
         scan_left: &mut u64,
     ) -> Option<Arc<[String]>> {
-        let stamp = std::fs::metadata(current).ok().map(|m| DiskFileStamp { len: m.len(), modified: m.modified().ok() });
+        let stamp = std::fs::metadata(current)
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .and_then(|m| Some(DiskFileStamp { len: m.len(), modified: m.modified().ok()? }));
         if let Some(ref stamp) = stamp
             && let Some(entry) = self.entries.get(current_key)
             && entry.stamp == *stamp
@@ -5361,7 +5364,7 @@ impl DedicatedDiskLinkCache {
             return Some(Arc::clone(&entry.raw_paths));
         }
         let before = *scan_left;
-        #[cfg(test)]
+        #[cfg(all(test, not(target_arch = "wasm32")))]
         {
             self.disk_reads += 1;
         }
@@ -5450,6 +5453,9 @@ impl TabStructuralKey {
 
 struct DedicatedLockSnapshot {
     names_from_file: bool,
+    scope: Option<solidcraft_engine::io::vfs::PathScope>,
+    network_policy: solidcraft_engine::io::vfs::NetworkPolicy,
+    allowed_hosts: Vec<String>,
     tabs: Vec<TabStructuralKey>,
     open_tabs: Vec<OpenTabRef>,
     subtrees: Vec<DedicatedSubtree>,
@@ -5457,8 +5463,18 @@ struct DedicatedLockSnapshot {
 }
 
 impl DedicatedLockSnapshot {
-    fn matches_app(&self, app: &SolveApp) -> bool {
-        if self.names_from_file != app.preferences.names_from_file {
+    fn matches_app(
+        &self,
+        app: &SolveApp,
+        scope: &Option<solidcraft_engine::io::vfs::PathScope>,
+        network_policy: &solidcraft_engine::io::vfs::NetworkPolicy,
+        allowed_hosts: &[String],
+    ) -> bool {
+        if self.names_from_file != app.preferences.names_from_file
+            || self.scope != *scope
+            || self.network_policy != *network_policy
+            || self.allowed_hosts.as_slice() != allowed_hosts
+        {
             return false;
         }
         let mut i = 0usize;
@@ -5487,7 +5503,7 @@ impl DedicatedLockSnapshot {
 pub(crate) struct DedicatedLockCache {
     snapshot: Option<Arc<DedicatedLockSnapshot>>,
     disk_links: DedicatedDiskLinkCache,
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     rebuilds: usize,
 }
 
@@ -5507,13 +5523,13 @@ pub(crate) fn invalidate_dedicated_lock_cache_path(app: &SolveApp, path: &str) {
     cache.disk_links.invalidate_path(path);
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn dedicated_lock_cache_stats(app: &SolveApp) -> (usize, usize) {
     let cache = app.docs.dedicated_lock_cache.borrow();
     (cache.rebuilds, cache.disk_links.disk_reads)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn reset_dedicated_lock_cache_stats(app: &SolveApp) {
     let mut cache = app.docs.dedicated_lock_cache.borrow_mut();
     cache.rebuilds = 0;
@@ -5521,9 +5537,12 @@ pub(crate) fn reset_dedicated_lock_cache_stats(app: &SolveApp) {
 }
 
 fn cached_dedicated_snapshot(app: &SolveApp) -> Arc<DedicatedLockSnapshot> {
+    let scope = solidcraft_engine::io::vfs::current_scope();
+    let network_policy = solidcraft_engine::io::vfs::network_policy();
+    let allowed_hosts = solidcraft_engine::io::vfs::current_allowed_hosts();
     let mut cache = app.docs.dedicated_lock_cache.borrow_mut();
     if let Some(existing) = cache.snapshot.as_ref()
-        && existing.matches_app(app)
+        && existing.matches_app(app, &scope, &network_policy, &allowed_hosts)
     {
         return Arc::clone(existing);
     }
@@ -5561,12 +5580,20 @@ fn cached_dedicated_snapshot(app: &SolveApp) -> Arc<DedicatedLockSnapshot> {
         Vec::new()
     };
     let background_lock_info = build_background_lock_info(&subtrees);
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     {
         cache.rebuilds += 1;
     }
-    let snapshot =
-        Arc::new(DedicatedLockSnapshot { names_from_file: app.preferences.names_from_file, tabs, open_tabs, subtrees, background_lock_info });
+    let snapshot = Arc::new(DedicatedLockSnapshot {
+        names_from_file: app.preferences.names_from_file,
+        scope,
+        network_policy,
+        allowed_hosts,
+        tabs,
+        open_tabs,
+        subtrees,
+        background_lock_info,
+    });
     cache.snapshot = Some(Arc::clone(&snapshot));
     snapshot
 }
@@ -6240,6 +6267,9 @@ fn pump_tools(app: &mut SolveApp) {
             let owner_tab = active_tab;
             let working_tab = app.agent_chat.target_tab().unwrap_or(owner_tab);
             if working_tab != active_tab {
+                if app.docs.slot_for_tab(working_tab).is_none() {
+                    return;
+                }
                 let Some(pending) = take_pending_tool_requests(&app.agent_chat) else { return };
                 if pending.is_empty() && app.agent_chat.held.is_empty() {
                     return;
@@ -6266,7 +6296,8 @@ fn pump_tools(app: &mut SolveApp) {
             }
         } else {
             if let Some(tab) = app.agent_chat.target_tab().filter(|tab| *tab != active_tab) {
-                if let Some(pending) = take_pending_tool_requests(&app.agent_chat)
+                if app.docs.slot_for_tab(tab).is_some()
+                    && let Some(pending) = take_pending_tool_requests(&app.agent_chat)
                     && (!pending.is_empty() || !app.agent_chat.held.is_empty())
                 {
                     let lock_ctx = (!pending.is_empty())
@@ -6335,6 +6366,9 @@ fn pump_tools(app: &mut SolveApp) {
     if !app.preferences.agent_shared_session
         && let Some(tab) = app.agent_chat.target_tab().filter(|tab| *tab != active_tab)
     {
+        if app.docs.slot_for_tab(tab).is_none() {
+            return;
+        }
         let Some(pending) = take_pending_tool_requests(&app.agent_chat) else { return };
         if pending.is_empty() && app.agent_chat.held.is_empty() {
             return;
