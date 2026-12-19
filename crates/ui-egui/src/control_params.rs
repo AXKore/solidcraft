@@ -515,6 +515,20 @@ pub(crate) struct AssistantReset {
     pub agent: Option<String>,
 }
 
+/// `assistant.open {document?, agent?}`: give a tab a dedicated assistant, without showing it or
+/// connecting its agent.
+#[derive(Default, Deserialize)]
+pub(crate) struct AssistantOpen {
+    pub document: Option<IdOrName>,
+    pub agent: Option<String>,
+}
+
+/// `assistant.close {document?}`: close a tab's dedicated assistant.
+#[derive(Default, Deserialize)]
+pub(crate) struct AssistantClose {
+    pub document: Option<IdOrName>,
+}
+
 /// `assistant.wait {document?, documents?, conversation?, since?, timeout_ms?, limit?, summary_only?, include_model_summary?}`
 /// (#24085, #26674): wait without polling until an Assistant conversation settles, pauses for
 /// approval, emits items past `since`, closes, or `timeout_ms` elapses. With `documents`, `conversation`

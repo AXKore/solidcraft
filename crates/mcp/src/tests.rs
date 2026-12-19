@@ -721,7 +721,9 @@ fn handshake_and_tools_list() {
         "quit_app",
         "preferences",
         "agent_cursor",
+        "assistant_close",
         "assistant_list",
+        "assistant_open",
         "assistant_read",
         "assistant_reset",
         "assistant_send",
@@ -6706,6 +6708,8 @@ fn assistant_tools_need_the_desktop_app() {
         ("assistant_send", json!({"prompt": "Add a 5 mm hole"})),
         ("assistant_stop", json!({})),
         ("assistant_reset", json!({})),
+        ("assistant_open", json!({})),
+        ("assistant_close", json!({})),
         ("assistant_wait", json!({})),
     ] {
         let r = raw_tool(&mut s, name, args);
@@ -6767,6 +6771,17 @@ fn assistant_tools_bridge_to_the_assistant_methods() {
     let (b, r, is_err) = app_tool("assistant_reset", json!({"agent": "   "}));
     assert!(is_err && b.calls.is_empty(), "blank agent is not sent: {r}");
 
+    let (b, r, is_err) = app_tool("assistant_open", json!({"document": "Bracket", "agent": "agent-a"}));
+    assert!(!is_err, "{r}");
+    assert_eq!(app_methods(&b), ["assistant.open"]);
+    assert_eq!(b.calls[0].1, json!({"document": "Bracket", "agent": "agent-a"}));
+    let (b, r, is_err) = app_tool("assistant_open", json!({"agent": " "}));
+    assert!(is_err && b.calls.is_empty(), "blank agent is not sent: {r}");
+    let (b, r, is_err) = app_tool("assistant_close", json!({"document": 3}));
+    assert!(!is_err, "{r}");
+    assert_eq!(app_methods(&b), ["assistant.close"]);
+    assert_eq!(b.calls[0].1, json!({"document": 3}));
+
     let (b, r, is_err) = app_tool(
         "assistant_wait",
         json!({"document": "Bracket", "conversation": "main", "since": 2, "timeout_ms": 5_000, "limit": 50, "summary_only": true, "include_model_summary": true}),
@@ -6807,6 +6822,8 @@ fn assistant_tools_have_narrow_schemas_and_no_approval_tool() {
         ("assistant_send", false),
         ("assistant_stop", false),
         ("assistant_reset", false),
+        ("assistant_open", false),
+        ("assistant_close", false),
         ("assistant_wait", true),
     ] {
         let t = find(name);
@@ -6821,15 +6838,11 @@ fn assistant_tools_have_narrow_schemas_and_no_approval_tool() {
     }
     assert_eq!(find("assistant_send")["inputSchema"]["required"], json!(["prompt"]));
     assert_eq!(find("assistant_list")["inputSchema"]["properties"], json!({}));
-    for name in ["assistant_read", "assistant_send", "assistant_stop", "assistant_reset", "assistant_wait"] {
+    for name in ["assistant_read", "assistant_send", "assistant_stop", "assistant_reset", "assistant_open", "assistant_close", "assistant_wait"] {
         assert!(find(name)["inputSchema"]["properties"]["document"]["anyOf"].is_array(), "{name}");
     }
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-    assert!(
-        names.iter().all(|n| !n.starts_with("assistant_")
-            || ["assistant_list", "assistant_read", "assistant_send", "assistant_stop", "assistant_reset", "assistant_wait"].contains(n)),
-        "{names:?}"
-    );
+    assert!(names.iter().all(|n| !n.starts_with("assistant_") || crate::ASSISTANT_TOOLS.contains(n)), "{names:?}");
     let mut s = server();
     // Unknown arguments, a missing prompt and a wrong type are schema errors.
     for (name, args) in [
@@ -6840,6 +6853,9 @@ fn assistant_tools_have_narrow_schemas_and_no_approval_tool() {
         ("assistant_stop", json!({"all": true})),
         ("assistant_reset", json!({"bogus": 1})),
         ("assistant_reset", json!({"agent": 123})),
+        ("assistant_open", json!({"conversation": "dedicated"})),
+        ("assistant_open", json!({"agent": 123})),
+        ("assistant_close", json!({"force": true})),
         ("assistant_wait", json!({"bogus": 1})),
         ("assistant_wait", json!({"timeout_ms": "forever"})),
         ("assistant_wait", json!({"documents": "not-an-array"})),
@@ -6852,7 +6868,7 @@ fn assistant_tools_have_narrow_schemas_and_no_approval_tool() {
 /// says it is a tool.
 #[test]
 fn assistant_tools_are_not_batch_steps() {
-    for name in ["assistant_list", "assistant_read", "assistant_send", "assistant_stop", "assistant_reset", "assistant_wait"] {
+    for name in crate::ASSISTANT_TOOLS.iter().copied() {
         let mut s = server();
         let r = raw_tool(&mut s, "batch", json!({"commands": [{"command": name}]}));
         assert_eq!(r["result"]["isError"], json!(true), "{name}: {r}");

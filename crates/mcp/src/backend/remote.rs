@@ -209,13 +209,14 @@ impl Remote {
             effect: control_pending::effect(method, &params),
             // A lost close/new reply must not close another tab or open a second one; a lost
             // `assistant.send` reply must not send the same prompt to the Assistant twice, a lost
-            // `assistant.stop` reply must not cancel a later turn, and a lost `assistant.reset`
-            // reply must not wipe a later conversation.
+            // `assistant.stop` reply must not cancel a later turn, and a lost `assistant.reset` or
+            // `assistant.close` reply must not wipe a later conversation.
             once: method == "engine.batch"
                 || method == "app.quit"
                 || method == "assistant.send"
                 || method == "assistant.stop"
                 || method == "assistant.reset"
+                || method == "assistant.close"
                 || (method == "ui.documents" && params.get("action").and_then(Value::as_str).is_some()),
             read_only,
             params: Self::scoped(params),

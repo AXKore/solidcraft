@@ -3106,41 +3106,86 @@ pub(crate) fn check_dedicated_path_write(app: &SolveApp, owner_tab: u64, path: &
     None
 }
 
+/// Why a tab may not own a dedicated assistant: another tab's one already works on its linked designs.
+pub(crate) enum DedicatedConflict {
+    /// The tab's design is one of those the named tab's dedicated assistant works on.
+    Inside(String),
+    /// One of the designs the tab links has a dedicated assistant of its own, in the named tab.
+    Contains(String),
+}
+
+/// What stands in the way of a dedicated assistant on the open tab numbered `tab` (#25499).
+fn dedicated_conflict(app: &SolveApp, tab: u64) -> Option<DedicatedConflict> {
+    if dedicated_count(app) == 0 {
+        return None;
+    }
+    let session = if tab == app.docs.current_tab() { &app.session } else { &app.docs.slot_for_tab(tab)?.session };
+    let lock_ctx = LockContext::from_app(app, tab, session, None);
+    let subtrees = lock_ctx.subtrees();
+    if let Some(path) = session.path.as_deref()
+        && let Some(existing) = subtrees.iter().find(|s| s.contains_path(path))
+    {
+        return Some(DedicatedConflict::Inside(existing.owner_name.clone()));
+    }
+    let direct_links: Vec<String> = session_design_links(session).into_iter().map(|(_, p)| p).collect();
+    let own_descendants = collect_linked_descendants(session.path.as_deref(), &direct_links, &lock_ctx.open_tabs);
+    subtrees
+        .iter()
+        .find(|s| s.owner_path.as_deref().is_some_and(|op| own_descendants.iter().any(|dp| crate::documents::same_path(dp, op))))
+        .map(|existing| DedicatedConflict::Contains(existing.owner_name.clone()))
+}
+
+/// Give the open tab numbered `tab` a dedicated assistant without showing it or connecting its
+/// agent: the panel keeps the conversation it shows, and the first message starts the agent
+/// (`assistant.open`). `agent` is the agent it runs, Main's when left out.
+pub(crate) fn open_dedicated_behind(app: &mut SolveApp, tab: u64, agent: Option<String>) -> std::result::Result<(), DedicatedConflict> {
+    if let Some(conflict) = dedicated_conflict(app, tab) {
+        return Err(conflict);
+    }
+    let mut dedicated = AgentChat::default();
+    dedicated.dedicated = true;
+    dedicated.agent_id = agent.or_else(|| main_chat(app).agent_id.clone());
+    if tab == app.docs.current_tab() {
+        if let Some(mut parked) = app.docs.take_parked_agent_chat() {
+            parked.disconnect_document(&mut app.session, false);
+        }
+        continue_in_document_on(&mut dedicated, &app.session);
+        app.docs.shared_agent_chat = None;
+        app.docs.active_tab_dedicated_chat = Some(Box::new(dedicated));
+        app.docs.active_dedicated_chat = true;
+        app.docs.viewing_dedicated = false;
+    } else if let Some(slot) = app.docs.slot_for_tab_mut(tab) {
+        continue_in_document_on(&mut dedicated, &slot.session);
+        let mut parked = std::mem::replace(&mut slot.agent_chat, dedicated);
+        parked.disconnect_document(&mut slot.session, false);
+        slot.dedicated_chat = true;
+    }
+    Ok(())
+}
+
 /// Spawn a dedicated assistant for the active tab alongside the shared Main assistant (#25499).
 pub(crate) fn open_dedicated_chat(app: &mut SolveApp, ctx: Option<&egui::Context>) {
     if !app.preferences.agent_shared_session || app.docs.active_dedicated_chat || !shown(app) {
         return;
     }
-    let active_tab = app.docs.current_tab();
-    if dedicated_count(app) > 0 {
-        let lock_ctx = LockContext::from_app(app, active_tab, &app.session, None);
-        let subtrees = lock_ctx.subtrees();
-        if let Some(path) = app.session.path.as_deref()
-            && let Some(existing) = subtrees.iter().find(|s| s.contains_path(path))
-        {
+    match dedicated_conflict(app, app.docs.current_tab()) {
+        Some(DedicatedConflict::Inside(owner)) => {
             app.set_status(
                 format!(
-                    "Cannot open a dedicated assistant on this tab because it is already inside dedicated assistant \"{}\"’s linked subtree",
-                    existing.owner_name
+                    "Cannot open a dedicated assistant on this tab because it is already inside dedicated assistant \"{owner}\"’s linked subtree"
                 ),
                 true,
             );
             return;
         }
-        let direct_links: Vec<String> = session_design_links(&app.session).into_iter().map(|(_, p)| p).collect();
-        let own_descendants = collect_linked_descendants(app.session.path.as_deref(), &direct_links, &lock_ctx.open_tabs);
-        if let Some(existing) =
-            subtrees.iter().find(|s| s.owner_path.as_deref().is_some_and(|op| own_descendants.iter().any(|dp| crate::documents::same_path(dp, op))))
-        {
+        Some(DedicatedConflict::Contains(owner)) => {
             app.set_status(
-                format!(
-                    "Cannot open a dedicated assistant on this tab because its linked subtree already contains dedicated assistant \"{}\"",
-                    existing.owner_name
-                ),
+                format!("Cannot open a dedicated assistant on this tab because its linked subtree already contains dedicated assistant \"{owner}\""),
                 true,
             );
             return;
         }
+        None => {}
     }
     if let Some(mut parked) = app.docs.take_parked_agent_chat() {
         parked.disconnect_document(&mut app.session, false);

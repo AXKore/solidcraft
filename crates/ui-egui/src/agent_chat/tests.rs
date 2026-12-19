@@ -12389,6 +12389,17 @@ fn dedicated_assistant_refuses_nested_subtree_dedication() {
     assert!(app.docs.slot(1).unwrap().dedicated_chat);
     assert!(app.status.as_ref().is_some_and(|(_, _, is_err)| *is_err), "expected error status when dedicating enclosing parent");
 
+    // `assistant.open` refuses both too, whichever tab is shown, and changes nothing.
+    for shown in [0, 1] {
+        crate::documents::switch(&mut app, shown);
+        for (tab, says) in [("Child", "is linked under a tab that has a dedicated assistant"), ("MasterAsm", "linked under that one already has")] {
+            let q = crate::control_params::AssistantOpen { document: Some(crate::control_params::IdOrName::Name(tab.into())), agent: None };
+            let err = super::bridge::open(&mut app, q).expect_err(says);
+            assert!(err.contains(says), "{tab}: {err}");
+            assert_eq!(dedicated_count(&app), 1, "{tab}");
+        }
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

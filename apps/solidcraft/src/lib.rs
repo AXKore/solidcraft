@@ -3596,7 +3596,7 @@ mod prefs_writer_tests {
         let reset_val: Value = serde_json::from_str(&text(&reset)).unwrap();
         assert_eq!(reset_val["reset"], true, "{reset_val}");
         assert_eq!(b.0.app.agent_chat.input, "a half-written message");
-        // With the Assistant off, all six say so.
+        // With the Assistant off, all of them say so.
         b.0.app.preferences.ai_features = false;
         for (tool, args) in [
             ("assistant_list", json!({})),
@@ -3604,6 +3604,8 @@ mod prefs_writer_tests {
             ("assistant_send", json!({"prompt": "x"})),
             ("assistant_stop", json!({})),
             ("assistant_reset", json!({})),
+            ("assistant_open", json!({})),
+            ("assistant_close", json!({})),
             ("assistant_wait", json!({})),
         ] {
             let reply = solidcraft_mcp::call_tool(&mut b, tool, &args);
