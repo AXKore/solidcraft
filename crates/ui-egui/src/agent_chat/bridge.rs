@@ -1106,11 +1106,12 @@ pub(crate) fn open(app: &mut SolveApp, q: AssistantOpen) -> Result<Value, String
         }
         super::open_dedicated_behind(app, tab.tab_id, agent).map_err(|conflict| match conflict {
             super::DedicatedConflict::Inside(_) => {
-                "assistant.open: that design is linked under a tab that has a dedicated assistant, which already works on it (see `dedicated_chat` in `assistant.list`)"
+                "assistant.open: that design is linked under a tab that has a dedicated assistant, which already works on it (see `dedicated_chat` in `assistant.list`)".to_owned()
             }
             super::DedicatedConflict::Contains(_) => {
-                "assistant.open: a design linked under that one already has a dedicated assistant (see `dedicated_chat` in `assistant.list`): close it first"
+                "assistant.open: a design linked under that one already has a dedicated assistant (see `dedicated_chat` in `assistant.list`): close it first".to_owned()
             }
+            super::DedicatedConflict::Limit(reason) => format!("assistant.open: {reason}"),
         })?;
     } else if let Some(agent) = agent
         && with_wait_conversation(app, tab, WaitConversation::Dedicated, |chat, _| chat.agent_id.as_ref() != Some(&agent)).ok_or_else(gone)?
@@ -3097,5 +3098,68 @@ mod tests {
         refused(&mut app, AssistantOpen::default(), "Main Assistant is working on that tab");
         app.preferences.ai_features = false;
         refused(&mut app, AssistantOpen::default(), "turned off");
+    }
+
+    #[test]
+    fn dedicated_limit_conflict_reports_when_cap_is_reached() {
+        assert_eq!(super::super::dedicated_limit_conflict(0, 2), None);
+        assert_eq!(super::super::dedicated_limit_conflict(1, 2), None);
+        let at_cap = super::super::dedicated_limit_conflict(2, 2).expect("refused at cap");
+        assert!(at_cap.contains("At most 2 dedicated assistants can run at once on this machine (2 already open)"), "{at_cap}");
+        let over_cap = super::super::dedicated_limit_conflict(5, 4).expect("refused above cap");
+        assert!(over_cap.contains("At most 4 dedicated assistants can run at once on this machine (5 already open)"), "{over_cap}");
+    }
+
+    #[test]
+    fn open_enforces_dedicated_limit_keeps_idempotent_and_reopens_after_close() {
+        let (mut app, _main_probe, _ctx) = fixture();
+        app.preferences.agent_shared_session = true;
+        app.session.doc_mut().name = "Shown".into();
+        let max = super::super::max_dedicated_assistants();
+        assert!(max >= 2, "machine cap is always at least 2");
+
+        for i in 1..max {
+            let mut session = solidcraft_engine_app::session();
+            session.doc_mut().name = format!("Tab{i}");
+            crate::documents::open_tab_behind(&mut app, session).expect("behind tab opens");
+        }
+        let mut extra = solidcraft_engine_app::session();
+        extra.doc_mut().name = "Extra".into();
+        crate::documents::open_tab_behind(&mut app, extra).expect("extra tab opens");
+
+        // Fill every allowed dedicated slot across the shown tab and behind tabs.
+        let first = open(&mut app, AssistantOpen { document: None, agent: None }).expect("shown opens");
+        assert_eq!(first["opened"], true, "{first}");
+        for i in 1..max {
+            let opened = open(&mut app, AssistantOpen { document: doc(&format!("Tab{i}")), agent: None }).expect("slot opens");
+            assert_eq!(opened["opened"], true, "{opened}");
+        }
+        assert_eq!(super::super::open_dedicated_assistant_count(&app), max);
+
+        // Opening on another tab is refused by both `assistant.open` and `open_dedicated_chat`.
+        let expected = format!("At most {max} dedicated assistants");
+        let err = open(&mut app, AssistantOpen { document: doc("Extra"), agent: None }).expect_err("cap reached");
+        assert!(err.contains(&expected), "{err}");
+        assert_eq!(super::super::open_dedicated_assistant_count(&app), max);
+
+        let extra_idx = (1..=max).find(|&idx| app.docs.slot(idx).is_some_and(|s| s.session.doc().name == "Extra")).expect("extra index");
+        crate::documents::switch(&mut app, extra_idx);
+        app.status = None;
+        crate::agent_chat::open_dedicated_chat(&mut app, None);
+        assert!(!app.docs.active_dedicated_chat);
+        assert!(app.status.as_ref().is_some_and(|(msg, _, is_err)| *is_err && msg.contains(&expected)), "{:?}", app.status);
+        assert_eq!(super::super::open_dedicated_assistant_count(&app), max);
+
+        // Re-opening on a tab that already owns a dedicated assistant stays idempotent at the cap.
+        let idempotent = open(&mut app, AssistantOpen { document: doc("Shown"), agent: None }).expect("idempotent at cap");
+        assert_eq!((&idempotent["opened"], &idempotent["dedicated_chat"]), (&json!(false), &json!(true)), "{idempotent}");
+
+        // Closing one dedicated assistant frees a slot for `Extra`.
+        let closed = close(&mut app, AssistantClose { document: doc("Tab1") }).expect("close frees slot");
+        assert_eq!(closed["closed"], true, "{closed}");
+        assert_eq!(super::super::open_dedicated_assistant_count(&app), max - 1);
+        let reopened = open(&mut app, AssistantOpen { document: doc("Extra"), agent: None }).expect("reopens after close");
+        assert_eq!((&reopened["opened"], &reopened["dedicated_chat"]), (&json!(true), &json!(true)), "{reopened}");
+        assert_eq!(super::super::open_dedicated_assistant_count(&app), max);
     }
 }

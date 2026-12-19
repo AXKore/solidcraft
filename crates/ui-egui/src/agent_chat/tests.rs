@@ -11829,7 +11829,24 @@ fn dedicated_assistant_shows_warning_banner_at_three_or_more() {
 
     // Tab 2 dedicated (#3).
     crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
-    open_dedicated_chat(&mut h.app, None);
+    if max_dedicated_assistants() >= 3 {
+        open_dedicated_chat(&mut h.app, None);
+    } else {
+        // Low-core runners cap `open_dedicated_chat` at 2; set the third tab's state directly so
+        // the warning banner is still verified when the host has <= 4 physical cores.
+        let mut dedicated = AgentChat::default();
+        dedicated.dedicated = true;
+        dedicated.open = true;
+        dedicated.agent_id = h.app.agent_chat.agent_id.clone();
+        std::mem::swap(&mut h.app.agent_chat, &mut dedicated);
+        h.app.agent_chat.swap_panel_shell(&mut dedicated);
+        h.app.agent_chat.open = true;
+        h.app.agent_chat.dedicated = true;
+        h.app.docs.shared_agent_chat = Some(Box::new(dedicated));
+        h.app.docs.active_tab_dedicated_chat = None;
+        h.app.docs.active_dedicated_chat = true;
+        h.app.docs.viewing_dedicated = true;
+    }
     assert_eq!(dedicated_count(&h.app), 3);
     h.frames(2);
     assert!(rect_of("agent_chat:many_dedicated_banner").is_some(), "warning banner must appear when >= 3 dedicated chats are open");

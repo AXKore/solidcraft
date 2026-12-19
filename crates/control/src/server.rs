@@ -201,6 +201,8 @@ pub struct Hub {
     wake: Box<dyn Fn() + Send + Sync>,
     /// Longest request line accepted.
     max_line: usize,
+    /// Maximum concurrent connections accepted across all listeners.
+    max_connections: usize,
     waits: Waits,
     watch: &'static DocumentWatch,
     running: Arc<Running>,
@@ -217,6 +219,7 @@ impl Hub {
             protocol: Box::new(protocol),
             wake: Box::new(wake),
             max_line,
+            max_connections: MAX_CONNECTIONS,
             waits: Waits::default(),
             watch: &DOCUMENT_WATCH,
             running: Arc::new(Running::new()),
@@ -232,16 +235,22 @@ impl Hub {
         self
     }
 
+    /// Override the maximum number of concurrent connections served across all listeners.
+    pub fn with_max_connections(mut self, max: usize) -> Self {
+        self.max_connections = max.max(1);
+        self
+    }
+
     /// Another document watch than the app's [`DOCUMENT_WATCH`] (tests).
     pub fn with_watch(mut self, watch: &'static DocumentWatch) -> Self {
         self.watch = watch;
         self
     }
 
-    /// Serve `listener` with `token` on threads of their own, at most [`MAX_CONNECTIONS`]
-    /// connections at once. `patient`: every request may wait as long as a batch (a person decides
-    /// on it). A listener that is not on a loopback address is refused: the channel never goes on
-    /// the network.
+    /// Serve `listener` with `token` on threads of their own, at most `self.max_connections`
+    /// connections at once ([`MAX_CONNECTIONS`] by default). `patient`: every request may wait as
+    /// long as a batch (a person decides on it). A listener that is not on a loopback address is
+    /// refused: the channel never goes on the network.
     pub fn listen(self: &Arc<Self>, listener: TcpListener, token: String, requests: Sender<ControlRequest>, patient: bool) -> std::io::Result<()> {
         self.listen_stoppable(listener, token, requests, patient).map(drop)
     }
@@ -258,7 +267,7 @@ impl Hub {
     ) -> std::io::Result<Stop> {
         let addr = listener.local_addr()?;
         require_loopback(addr)?;
-        let (hub, open, max_line) = (Arc::clone(self), Arc::clone(&self.open), self.max_line);
+        let (hub, open, max_connections, max_line) = (Arc::clone(self), Arc::clone(&self.open), self.max_connections, self.max_line);
         let token = Arc::new(token);
         let shared = Arc::new(Accepted::default());
         let (closed_tx, closed) = channel::<()>();
@@ -276,7 +285,7 @@ impl Hub {
                 accept(
                     listener,
                     open,
-                    MAX_CONNECTIONS,
+                    max_connections,
                     max_line,
                     REFUSAL_DRAIN,
                     &shared,
@@ -443,6 +452,18 @@ fn accept(
 
 /// Connections served at once, so a flood must not be able to spawn threads without end.
 pub const MAX_CONNECTIONS: usize = 16;
+
+/// Maximum number of dedicated assistants allowed to run concurrently for `physical_cores`
+/// physical CPU cores (half the cores, clamped to `2..=16`).
+pub fn max_dedicated_assistants_for_cores(physical_cores: usize) -> usize {
+    (physical_cores / 2).clamp(2, 16)
+}
+
+/// Maximum concurrent control-channel connections for `physical_cores` physical CPU cores:
+/// two connections per dedicated assistant plus headroom, and never below [`MAX_CONNECTIONS`].
+pub fn max_connections_for_cores(physical_cores: usize) -> usize {
+    (max_dedicated_assistants_for_cores(physical_cores) * 2 + 8).max(MAX_CONNECTIONS)
+}
 /// The error a connection is refused with when the operating system gives no thread to serve it,
 /// unrun, so the client reads why and sends the call again later rather than a reset (#26214).
 const NO_THREAD: &str = "no thread to serve this connection: try again";
@@ -2780,6 +2801,61 @@ mod tests {
         assert!(clients.iter().all(|c| c["client"] == "solidcraft-mcp"), "{refused}");
         assert!(clients.iter().any(|c| c["pid"] == 40_000 && c["subscribed"] == true), "{refused}");
         assert!(clients.iter().any(|c| c["pid"] == 40_001 && c.get("subscribed").is_none()), "{refused}");
+
+        drop(held);
+        stop.stop();
+    }
+
+    #[test]
+    fn core_based_limits_scale_and_clamp() {
+        let cases = [(1, 2, 16), (2, 2, 16), (4, 2, 16), (8, 4, 16), (16, 8, 24), (32, 16, 40), (64, 16, 40)];
+        for (cores, expected_dedicated, expected_connections) in cases {
+            assert_eq!(max_dedicated_assistants_for_cores(cores), expected_dedicated, "cores={cores}");
+            assert_eq!(max_connections_for_cores(cores), expected_connections, "cores={cores}");
+        }
+    }
+
+    #[test]
+    fn with_max_connections_allows_more_than_default_and_reports_dynamic_limit() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let limit = 20;
+        let clamped = Hub::new(Plain, || {}, MAX_LINE).with_max_connections(0);
+        assert_eq!(clamped.max_connections, 1);
+
+        let hub = Arc::new(Hub::new(Plain, || {}, MAX_LINE).with_max_connections(limit));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = channel::<ControlRequest>();
+        std::thread::spawn(move || {
+            for req in rx {
+                let _ = req.reply.send(json!({"ok": true, "result": {"document_id": "doc-1", "revision": 1}}));
+            }
+        });
+        let stop = hub.listen_stoppable(listener, token.into(), tx, false).unwrap();
+
+        let mut held = Vec::with_capacity(limit);
+        for i in 0..limit {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let pid = 50_000 + i as u32;
+            send(&mut s, &json!({"id": 1, "method": "document.revision", "token": token, "client": {"pid": pid, "name": "solidcraft-mcp"}})).unwrap();
+            let mut line = String::new();
+            BufReader::new(s.try_clone().unwrap()).read_line(&mut line).unwrap();
+            let ok: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(ok["ok"], true, "connection {i}: {ok}");
+            held.push(s);
+        }
+
+        let mut late = TcpStream::connect(addr).unwrap();
+        late.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        send(&mut late, &json!({"id": 1, "method": "document.revision", "token": token})).unwrap();
+        let mut line = String::new();
+        BufReader::new(late.try_clone().unwrap()).read_line(&mut line).unwrap();
+        let refused: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert_eq!(refused["error"], TOO_MANY_CONNECTIONS, "{refused}");
+        assert_eq!(refused["limit"], limit, "{refused}");
+        assert_eq!(refused["clients"].as_array().expect("clients array").len(), limit, "{refused}");
 
         drop(held);
         stop.stop();

@@ -109,9 +109,30 @@ fn signal(pid: u32, signal: sysinfo::Signal) -> bool {
     system.process(pid).and_then(|p| p.kill_with(signal)).unwrap_or(false)
 }
 
+/// Physical CPU core count on this computer, falling back to half the logical threads (at
+/// least 1) when the system does not report it, or `2` when that is unavailable too.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn physical_core_count() -> usize {
+    sysinfo::System::physical_core_count()
+        .ok()
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).max(1)))
+}
+
+/// Physical CPU core count in the browser build, where hardware topology is unavailable.
+#[cfg(target_arch = "wasm32")]
+pub fn physical_core_count() -> usize {
+    2
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn physical_core_count_is_positive() {
+        assert!(physical_core_count() >= 1);
+    }
 
     #[test]
     fn this_process_is_listed_with_its_program() {

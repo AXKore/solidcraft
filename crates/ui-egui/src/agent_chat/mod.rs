@@ -2736,6 +2736,31 @@ pub(crate) fn dedicated_count(app: &SolveApp) -> usize {
     usize::from(app.docs.active_dedicated_chat) + app.docs.background_slots().filter(|slot| slot.dedicated_chat).count()
 }
 
+/// Total number of open dedicated assistants across the active and background tabs.
+pub(crate) fn open_dedicated_assistant_count(app: &SolveApp) -> usize {
+    dedicated_count(app)
+}
+
+/// Maximum dedicated assistants allowed concurrently for this machine's physical core count.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn max_dedicated_assistants() -> usize {
+    solidcraft_control::server::max_dedicated_assistants_for_cores(solidcraft_engine::io::physical_core_count())
+}
+
+/// Maximum dedicated assistants allowed concurrently in the browser build (matches
+/// `physical_core_count()` returning `2`).
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn max_dedicated_assistants() -> usize {
+    2
+}
+
+/// Refusal message when opening another dedicated assistant would exceed `max`.
+fn dedicated_limit_conflict(open: usize, max: usize) -> Option<String> {
+    (open >= max).then(|| {
+        format!("At most {max} dedicated assistants can run at once on this machine ({open} already open); close one before opening another.")
+    })
+}
+
 /// Saved file paths of all currently open tabs that own a dedicated assistant plus their
 /// recursive linked assembly descendants (#25499).
 pub(crate) fn dedicated_locked_paths(app: &SolveApp) -> Vec<String> {
@@ -3106,17 +3131,21 @@ pub(crate) fn check_dedicated_path_write(app: &SolveApp, owner_tab: u64, path: &
     None
 }
 
-/// Why a tab may not own a dedicated assistant: another tab's one already works on its linked designs.
+/// Why a tab may not own a dedicated assistant: another tab's one already works on its linked designs,
+/// or this machine's concurrent dedicated-assistant limit has been reached.
 pub(crate) enum DedicatedConflict {
     /// The tab's design is one of those the named tab's dedicated assistant works on.
     Inside(String),
     /// One of the designs the tab links has a dedicated assistant of its own, in the named tab.
     Contains(String),
+    /// Opening another dedicated assistant would exceed this machine's concurrent limit.
+    Limit(String),
 }
 
 /// What stands in the way of a dedicated assistant on the open tab numbered `tab` (#25499).
 fn dedicated_conflict(app: &SolveApp, tab: u64) -> Option<DedicatedConflict> {
-    if dedicated_count(app) == 0 {
+    let open = open_dedicated_assistant_count(app);
+    if open == 0 {
         return None;
     }
     let session = if tab == app.docs.current_tab() { &app.session } else { &app.docs.slot_for_tab(tab)?.session };
@@ -3129,10 +3158,12 @@ fn dedicated_conflict(app: &SolveApp, tab: u64) -> Option<DedicatedConflict> {
     }
     let direct_links: Vec<String> = session_design_links(session).into_iter().map(|(_, p)| p).collect();
     let own_descendants = collect_linked_descendants(session.path.as_deref(), &direct_links, &lock_ctx.open_tabs);
-    subtrees
-        .iter()
-        .find(|s| s.owner_path.as_deref().is_some_and(|op| own_descendants.iter().any(|dp| crate::documents::same_path(dp, op))))
-        .map(|existing| DedicatedConflict::Contains(existing.owner_name.clone()))
+    if let Some(existing) =
+        subtrees.iter().find(|s| s.owner_path.as_deref().is_some_and(|op| own_descendants.iter().any(|dp| crate::documents::same_path(dp, op))))
+    {
+        return Some(DedicatedConflict::Contains(existing.owner_name.clone()));
+    }
+    dedicated_limit_conflict(open, max_dedicated_assistants()).map(DedicatedConflict::Limit)
 }
 
 /// Give the open tab numbered `tab` a dedicated assistant without showing it or connecting its
@@ -3183,6 +3214,10 @@ pub(crate) fn open_dedicated_chat(app: &mut SolveApp, ctx: Option<&egui::Context
                 format!("Cannot open a dedicated assistant on this tab because its linked subtree already contains dedicated assistant \"{owner}\""),
                 true,
             );
+            return;
+        }
+        Some(DedicatedConflict::Limit(reason)) => {
+            app.set_status(reason, true);
             return;
         }
         None => {}

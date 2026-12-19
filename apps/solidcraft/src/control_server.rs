@@ -126,14 +126,18 @@ impl Protocol for SolidCraft {
 fn hub(ctx: egui::Context, wake: Wake) -> Arc<Hub> {
     static HUB: OnceLock<Arc<Hub>> = OnceLock::new();
     Arc::clone(HUB.get_or_init(|| {
-        Arc::new(Hub::new(
-            SolidCraft,
-            move || {
-                ctx.request_repaint();
-                wake.run_logic_now();
-            },
-            MAX_LINE,
-        ))
+        let max_connections = server::max_connections_for_cores(solidcraft_engine::io::physical_core_count());
+        Arc::new(
+            Hub::new(
+                SolidCraft,
+                move || {
+                    ctx.request_repaint();
+                    wake.run_logic_now();
+                },
+                MAX_LINE,
+            )
+            .with_max_connections(max_connections),
+        )
     }))
 }
 
