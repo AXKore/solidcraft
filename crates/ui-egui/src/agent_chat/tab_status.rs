@@ -48,14 +48,18 @@ pub(crate) fn tab_status(chat: &AgentChat) -> Option<TabStatus> {
 }
 
 /// The conversations at work in, or belonging to, the tab at `index`. With one conversation shared
-/// across tabs (`agent_shared_session`), Main is in the tab its turn works on, else in the shown one; a
-/// dedicated assistant is in its own tab, and also in the linked design's tab its turn works on.
+/// across tabs (`agent_shared_session`), Main is in the tab its turn works on while that tab is open,
+/// else in the shown one. With separate conversations per tab, Main is in the shown tab and also in
+/// any background linked tab its turn works on. A dedicated assistant is in its own tab, and also in
+/// the linked design's tab its turn works on.
 pub(crate) fn tab_chats(app: &SolveApp, index: usize) -> impl Iterator<Item = &AgentChat> {
     let docs = &app.docs;
     let shared = app.preferences.agent_shared_session;
     let at_work = move |chat: &AgentChat| chat.target_tab().and_then(|tab| docs.tab_index(tab)) == Some(index);
-    let main = Some(super::main_chat(app))
-        .filter(move |chat| if shared && chat.target_tab().is_some() { at_work(chat) } else { index == docs.active || at_work(chat) });
+    let main = Some(super::main_chat(app)).filter(move |chat| {
+        let pinned = shared && chat.target_tab().is_some_and(|tab| docs.tab_index(tab).is_some());
+        if pinned { at_work(chat) } else { index == docs.active || at_work(chat) }
+    });
     let shown_dedicated = if !docs.active_dedicated_chat {
         None
     } else if docs.viewing_dedicated {
@@ -77,9 +81,10 @@ pub(crate) fn tab_chats(app: &SolveApp, index: usize) -> impl Iterator<Item = &A
     )
 }
 
-/// The conversation whose status the tab at `index` shows: the most urgent of [`tab_chats`].
-fn tab_chat(app: &SolveApp, index: usize) -> Option<&AgentChat> {
-    tab_chats(app, index).min_by_key(|chat| urgency(tab_status(chat)))
+/// The conversation whose status the tab at `index` shows and that status: the most urgent of
+/// [`tab_chats`] that has one.
+fn tab_winner(app: &SolveApp, index: usize) -> Option<(&AgentChat, TabStatus)> {
+    tab_chats(app, index).filter_map(|chat| tab_status(chat).map(|status| (chat, status))).min_by_key(|(_, status)| urgency(Some(*status)))
 }
 
 /// The status of each open tab, indexed like the tabs: that of the most urgent Assistant there
@@ -89,7 +94,7 @@ pub(crate) fn tab_statuses(app: &SolveApp) -> Vec<Option<TabStatus>> {
     if !shown(app) {
         return vec![None; count];
     }
-    (0..count).map(|index| tab_chat(app, index).and_then(tab_status)).collect()
+    (0..count).map(|index| tab_winner(app, index).map(|(_, status)| status)).collect()
 }
 
 /// One tab in the [`AssistantOverview`].
@@ -106,20 +111,23 @@ pub(crate) struct OverviewEntry {
 }
 
 /// The Assistants of all tabs at a glance.
+///
+/// The counters count each distinct winning Assistant once, so one that marks both its own tab and
+/// a linked tab it works in is not counted twice.
 #[derive(Default)]
 pub(crate) struct AssistantOverview {
     /// The tabs with a status, and the shown tab, most urgent first (Waiting, Working, Error, NeedsAuth,
     /// Done, then the shown tab when it has none), in tab order within a kind.
     pub entries: Vec<OverviewEntry>,
-    /// Tabs whose turn runs (waiting ones are counted in `waiting_total`).
+    /// Assistants whose turn runs (waiting ones are counted in `waiting_total`).
     pub busy_tabs: usize,
-    /// Requests waiting for Allow or Deny, in all tabs.
+    /// Requests waiting for Allow or Deny, across all Assistants shown on tabs.
     pub waiting_total: usize,
-    /// Tabs with a finished turn nobody has looked at.
+    /// Assistants with a finished turn nobody has looked at.
     pub unread_done_tabs: usize,
-    /// Tabs whose Assistant stopped, failed, or ended its turn with an error.
+    /// Assistants that stopped, failed, or ended their turn with an error.
     pub error_tabs: usize,
-    /// Tabs whose Assistant needs a sign-in.
+    /// Assistants that need a sign-in.
     pub needs_auth_tabs: usize,
     /// A tab other than the shown one is working, waiting, failed or finished: worth a look.
     pub background_active: bool,
@@ -143,7 +151,10 @@ pub(crate) fn assistant_overview(app: &SolveApp) -> AssistantOverview {
         return overview;
     }
     let locale = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
-    for (index, status) in tab_statuses(app).into_iter().enumerate() {
+    let mut counted: Vec<*const AgentChat> = Vec::new();
+    for index in 0..app.docs.count() {
+        let winner = tab_winner(app, index);
+        let status = winner.map(|(_, status)| status);
         let active = index == app.docs.active;
         if status.is_none() && !active {
             continue;
@@ -155,13 +166,18 @@ pub(crate) fn assistant_overview(app: &SolveApp) -> AssistantOverview {
         } else {
             continue;
         };
-        match status {
-            Some(TabStatus::Waiting(n)) => overview.waiting_total += n,
-            Some(TabStatus::Working) => overview.busy_tabs += 1,
-            Some(TabStatus::Done) => overview.unread_done_tabs += 1,
-            Some(TabStatus::Error) => overview.error_tabs += 1,
-            Some(TabStatus::NeedsAuth) => overview.needs_auth_tabs += 1,
-            None => {}
+        if let Some((chat, status)) = winner {
+            let chat_ptr = std::ptr::from_ref(chat);
+            if !counted.iter().any(|&seen| std::ptr::eq(seen, chat_ptr)) {
+                counted.push(chat_ptr);
+                match status {
+                    TabStatus::Waiting(n) => overview.waiting_total += n,
+                    TabStatus::Working => overview.busy_tabs += 1,
+                    TabStatus::Done => overview.unread_done_tabs += 1,
+                    TabStatus::Error => overview.error_tabs += 1,
+                    TabStatus::NeedsAuth => overview.needs_auth_tabs += 1,
+                }
+            }
         }
         if !active && matches!(status, Some(TabStatus::Waiting(_) | TabStatus::Working | TabStatus::Error | TabStatus::Done)) {
             overview.background_active = true;
@@ -172,7 +188,7 @@ pub(crate) fn assistant_overview(app: &SolveApp) -> AssistantOverview {
             title: locale.given_name(&crate::documents::tab_name(app, session)),
             active,
             status,
-            stage: tab_chat(app, index).and_then(AgentChat::current_stage).map(str::to_string),
+            stage: winner.and_then(|(chat, _)| chat.current_stage()).map(str::to_string),
         });
     }
     overview.entries.sort_by_key(|e| (urgency(e.status), e.index));

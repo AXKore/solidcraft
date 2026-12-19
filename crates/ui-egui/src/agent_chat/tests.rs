@@ -12404,7 +12404,7 @@ fn a_tab_an_assistant_works_in_shows_it() {
     assert_eq!(tab_statuses(&app), [working, working, None], "the same with Main in the panel");
     crate::documents::switch(&mut app, 2);
     assert_eq!(tab_statuses(&app), [working, working, None], "the same from a third tab");
-    assert_eq!(assistant_overview(&app).busy_tabs, 2);
+    assert_eq!(assistant_overview(&app).busy_tabs, 1, "one Assistant marks both tabs");
 
     // Main works in the third tab, and stays marked there when another one is shown.
     app.agent_chat.state = Some(State::Ready);
@@ -12412,11 +12412,82 @@ fn a_tab_an_assistant_works_in_shows_it() {
     assert_eq!(app.agent_chat.target_tab(), Some(other));
     crate::documents::switch(&mut app, 1);
     assert_eq!(tab_statuses(&app), [working, working, working]);
+    assert_eq!(assistant_overview(&app).busy_tabs, 2, "dedicated and Main both work");
 
     // Its turn over, the dedicated one is marked in its own tab only.
     ended(&script, "");
     poll(&mut app, &ctx);
     assert_eq!(tab_statuses(&app), [Some(TabStatus::Done), None, working]);
+}
+
+/// An Assistant marking both its own tab and a linked tab counts once in the overview; a tab with
+/// several Assistants shows the most urgent one and that Assistant's stage; a shared Main turn whose
+/// target tab closed falls back to the shown tab.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn overview_deduplicates_linked_assistant_and_picks_urgent_winner() {
+    use super::tab_status::{TabStatus, assistant_overview, tab_statuses};
+    let (mut app, _main_script, ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    let owner = app.docs.active_tab();
+    crate::documents::open_tab_behind(&mut app, solidcraft_engine::Session::default()).unwrap();
+    crate::documents::open_tab_behind_at(&mut app, solidcraft_engine::Session::default(), 2).unwrap();
+    let (linked, closed) = (app.docs.slot(1).unwrap().tab, app.docs.slot(2).unwrap().tab);
+
+    // Dedicated assistant (tab 0) works on linked tab 1 with a stage set.
+    open_dedicated_chat(&mut app, None);
+    let script = Script::default();
+    app.agent_chat.backend = Some(Box::new(script));
+    app.agent_chat.state = Some(State::Ready);
+    send(&mut app, &ctx, "work on the linked design".into());
+    app.agent_chat.turn.as_mut().unwrap().current_stage = Some("Drilling holes".into());
+    set_dedicated_working_tab(&mut app, owner, linked);
+
+    let overview = assistant_overview(&app);
+    assert_eq!(overview.busy_tabs, 1, "one working Assistant marks two tabs");
+    let stage_for = |index| overview.entries.iter().find(|entry| entry.index == index).and_then(|entry| entry.stage.as_deref());
+    assert_eq!(stage_for(0), Some("Drilling holes"));
+    assert_eq!(stage_for(1), Some("Drilling holes"));
+
+    // A pending approval on that same dedicated assistant marks both tabs Waiting(1) but counts once.
+    app.agent_chat.items.push(Item::Permission { key: 1, title: "batch".into(), options: Vec::new(), answer: None, plan: None });
+    assert_eq!(tab_statuses(&app), [Some(TabStatus::Waiting(1)), Some(TabStatus::Waiting(1)), None]);
+    let overview = assistant_overview(&app);
+    assert_eq!((overview.waiting_total, overview.busy_tabs), (1, 0), "one waiting Assistant marks two tabs");
+
+    // Urgency on one tab: Main (Working, with its own stage) loses to Dedicated (Waiting(1)) on tab 0,
+    // while Dedicated's stage does not leak from Main.
+    switch_chat_view(&mut app, false);
+    app.agent_chat.state = Some(State::Ready);
+    send(&mut app, &ctx, "main".into());
+    assert_eq!(app.agent_chat.target_tab(), Some(owner));
+    app.agent_chat.turn.as_mut().unwrap().current_stage = Some("Main step".into());
+    assert_eq!(tab_statuses(&app), [Some(TabStatus::Waiting(1)), Some(TabStatus::Waiting(1)), None]);
+    let overview = assistant_overview(&app);
+    assert_eq!((overview.waiting_total, overview.busy_tabs), (1, 0));
+    let tab0 = overview.entries.iter().find(|entry| entry.index == 0).unwrap();
+    assert_eq!((tab0.status, tab0.stage.as_deref()), (Some(TabStatus::Waiting(1)), Some("Drilling holes")));
+
+    // Reverse on tab 0: Dedicated is Working, Main is Waiting(1) on tab 0 -> Main wins there,
+    // while Dedicated stays Working on linked tab 1 (so both distinct Assistants are counted).
+    app.docs.active_tab_dedicated_chat.as_deref_mut().unwrap().items.clear();
+    app.agent_chat.items.push(Item::Permission { key: 2, title: "batch".into(), options: Vec::new(), answer: None, plan: None });
+    assert_eq!(tab_statuses(&app), [Some(TabStatus::Waiting(1)), Some(TabStatus::Working), None]);
+    let overview = assistant_overview(&app);
+    assert_eq!((overview.waiting_total, overview.busy_tabs), (1, 1));
+    let tab0 = overview.entries.iter().find(|entry| entry.index == 0).unwrap();
+    assert_eq!((tab0.status, tab0.stage.as_deref()), (Some(TabStatus::Waiting(1)), Some("Main step")));
+    let tab1 = overview.entries.iter().find(|entry| entry.index == 1).unwrap();
+    assert_eq!((tab1.status, tab1.stage.as_deref()), (Some(TabStatus::Working), Some("Drilling holes")));
+
+    // Shared Main whose target_tab points to a closed tab falls back to the shown tab (docs.active).
+    app.agent_chat.items.clear();
+    crate::documents::close(&mut app, 2, true);
+    assert!(app.docs.tab_index(closed).is_none());
+    crate::documents::switch(&mut app, 1);
+    app.agent_chat.turn.as_mut().unwrap().target_tab = Some(closed);
+    app.agent_chat.items.push(Item::Permission { key: 3, title: "batch".into(), options: Vec::new(), answer: None, plan: None });
+    assert_eq!(tab_statuses(&app), [Some(TabStatus::Working), Some(TabStatus::Waiting(1))], "closed target_tab falls back to docs.active");
 }
 
 /// Clicking `+ Dedicated` is cleanly refused when the active tab already lies inside another
