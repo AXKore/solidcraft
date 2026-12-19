@@ -12490,6 +12490,121 @@ fn overview_deduplicates_linked_assistant_and_picks_urgent_winner() {
     assert_eq!(tab_statuses(&app), [Some(TabStatus::Working), Some(TabStatus::Waiting(1))], "closed target_tab falls back to docs.active");
 }
 
+/// Two dedicated assistants opening tabs alternately keep their tabs grouped side by side right
+/// after their own owner tab without moving focus; already-grouped tabs keep their internal order;
+/// targeting a tab opened far away pulls it to the end of the block without moving another owner.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dedicated_tabs_group_side_by_side_and_keep_focus() {
+    let tab_order = |app: &SolveApp| (0..app.docs.count()).filter_map(|i| app.docs.tab_id_at(i)).collect::<Vec<_>>();
+    let (mut app, _main_script, ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    let owner_a = app.docs.active_tab();
+    open_dedicated_chat(&mut app, None);
+    let script_a = Script::default();
+    app.agent_chat.backend = Some(Box::new(script_a));
+    app.agent_chat.state = Some(State::Ready);
+    send(&mut app, &ctx, "a".into());
+    let turn_a = app.agent_chat.active_turn().expect("turn A");
+
+    crate::documents::open_tab(&mut app, solidcraft_engine::Session::default()).unwrap();
+    let owner_b = app.docs.active_tab();
+    open_dedicated_chat(&mut app, None);
+    let script_b = Script::default();
+    app.agent_chat.backend = Some(Box::new(script_b));
+    app.agent_chat.state = Some(State::Ready);
+    send(&mut app, &ctx, "b".into());
+    let turn_b = app.agent_chat.active_turn().expect("turn B");
+
+    let open_for = |app: &mut SolveApp, owner: u64, turn: &Arc<std::sync::atomic::AtomicBool>| {
+        let at = dedicated_group_insert_at(app, owner).expect("insert position");
+        crate::documents::open_tab_behind_at(app, solidcraft_engine::Session::default(), at).unwrap();
+        let tab_id = app.docs.tab_id_at(at).expect("new tab id");
+        record_dedicated_opened_tab(app, turn, tab_id);
+        tab_id
+    };
+
+    let a1 = open_for(&mut app, owner_a, &turn_a);
+    let b1 = open_for(&mut app, owner_b, &turn_b);
+    let a2 = open_for(&mut app, owner_a, &turn_a);
+    let b2 = open_for(&mut app, owner_b, &turn_b);
+    assert_eq!(tab_order(&app), [owner_a, a1, a2, owner_b, b1, b2]);
+    assert_eq!(app.docs.current_tab(), owner_b, "opening behind keeps focus on owner B");
+
+    // Targeting tabs already inside A's contiguous block preserves their internal order.
+    set_dedicated_working_tab(&mut app, owner_a, a1);
+    assert_eq!(tab_order(&app), [owner_a, a1, a2, owner_b, b1, b2]);
+    set_dedicated_working_tab(&mut app, owner_a, a2);
+    assert_eq!(tab_order(&app), [owner_a, a1, a2, owner_b, b1, b2]);
+
+    // Moving A's working tab pulls far_left, then far_right, to the end of A's block without moving B.
+    crate::documents::open_tab_behind_at(&mut app, solidcraft_engine::Session::default(), 0).unwrap();
+    let far_left = app.docs.tab_id_at(0).unwrap();
+    let end = app.docs.count();
+    crate::documents::open_tab_behind_at(&mut app, solidcraft_engine::Session::default(), end).unwrap();
+    let far_right = app.docs.tab_id_at(end).unwrap();
+    assert_eq!(tab_order(&app), [far_left, owner_a, a1, a2, owner_b, b1, b2, far_right]);
+
+    set_dedicated_working_tab(&mut app, owner_a, far_left);
+    assert_eq!(tab_order(&app), [owner_a, a1, a2, far_left, owner_b, b1, b2, far_right]);
+    set_dedicated_working_tab(&mut app, owner_a, far_right);
+    assert_eq!(tab_order(&app), [owner_a, a1, a2, far_right, far_left, owner_b, b1, b2]);
+    group_tab_with_dedicated(&mut app, owner_a, owner_b);
+    assert_eq!(tab_order(&app), [owner_a, a1, a2, far_right, far_left, owner_b, b1, b2], "another dedicated owner tab never moves");
+    assert_eq!(app.docs.current_tab(), owner_b, "regrouping keeps focus on owner B");
+}
+
+/// `dedicated_group_insert_at` returns the slot right after the contiguous block starting at
+/// `owner_tab`, even when one of the assistant's opened tabs sits before `owner_tab`; moving a tab
+/// from before `owner_tab` lands at the end of that block (including when the block is at the end).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dedicated_group_insert_at_ends_after_contiguous_block_with_tab_before_owner() {
+    let tab_order = |app: &SolveApp| (0..app.docs.count()).filter_map(|i| app.docs.tab_id_at(i)).collect::<Vec<_>>();
+    let (mut app, _main_script, ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    let owner_a = app.docs.active_tab();
+    open_dedicated_chat(&mut app, None);
+    let script_a = Script::default();
+    app.agent_chat.backend = Some(Box::new(script_a));
+    app.agent_chat.state = Some(State::Ready);
+    send(&mut app, &ctx, "a".into());
+    let turn_a = app.agent_chat.active_turn().expect("turn A");
+
+    crate::documents::open_tab_behind_at(&mut app, solidcraft_engine::Session::default(), 0).unwrap();
+    let loose = app.docs.tab_id_at(0).unwrap();
+    crate::documents::open_tab_behind_at(&mut app, solidcraft_engine::Session::default(), 2).unwrap();
+    let a0 = app.docs.tab_id_at(2).unwrap();
+    record_dedicated_opened_tab(&mut app, &turn_a, a0);
+    crate::documents::open_tab_behind_at(&mut app, solidcraft_engine::Session::default(), 3).unwrap();
+    let a1 = app.docs.tab_id_at(3).unwrap();
+    record_dedicated_opened_tab(&mut app, &turn_a, a1);
+
+    // Move a0 before owner_a, then add dedicated owner B and another tab after a1.
+    crate::documents::move_tab(&mut app, 2, 0);
+    crate::documents::open_tab_behind_at(&mut app, solidcraft_engine::Session::default(), 4).unwrap();
+    let owner_b = app.docs.tab_id_at(4).unwrap();
+    let slot_b = app.docs.slot_mut(4).unwrap();
+    slot_b.dedicated_chat = true;
+    slot_b.agent_chat.dedicated = true;
+    crate::documents::open_tab_behind_at(&mut app, solidcraft_engine::Session::default(), 5).unwrap();
+    let other = app.docs.tab_id_at(5).unwrap();
+    assert_eq!(tab_order(&app), [a0, loose, owner_a, a1, owner_b, other]);
+
+    assert_eq!(dedicated_group_insert_at(&app, owner_a), Some(4));
+    set_dedicated_working_tab(&mut app, owner_a, a0);
+    assert_eq!(tab_order(&app), [loose, owner_a, a1, a0, owner_b, other]);
+    assert_eq!(app.docs.current_tab(), owner_a);
+
+    // With owner B at the very end and an empty block, pulling `loose` places it right after B.
+    crate::documents::move_tab(&mut app, 4, 5);
+    assert_eq!(tab_order(&app), [loose, owner_a, a1, a0, other, owner_b]);
+    assert_eq!(dedicated_group_insert_at(&app, owner_b), Some(6));
+    group_tab_with_dedicated(&mut app, owner_b, loose);
+    assert_eq!(tab_order(&app), [owner_a, a1, a0, other, owner_b, loose]);
+    assert_eq!(app.docs.current_tab(), owner_a);
+}
+
 /// Clicking `+ Dedicated` is cleanly refused when the active tab already lies inside another
 /// active dedicated assistant's subtree OR when the active tab's linked subtree already contains
 /// another dedicated tab (#25499).
