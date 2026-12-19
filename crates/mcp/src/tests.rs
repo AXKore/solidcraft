@@ -6532,6 +6532,8 @@ impl crate::backend::Backend for AppTools {
             "assistant.send" => Ok(json!({"status": "started"})),
             "assistant.stop" => Ok(json!({"stopped": false})),
             "assistant.reset" => Ok(json!({"reset": true, "agent": null})),
+            "assistant.open" => Ok(json!({"opened": true})),
+            "assistant.close" => Ok(json!({"closed": true, "stopped": false})),
             "assistant.wait" => Ok(json!({"timed_out": false, "closed": false, "items": []})),
             other => Err(format!("unknown method `{other}`")),
         }
