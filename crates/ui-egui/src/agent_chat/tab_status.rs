@@ -47,33 +47,49 @@ pub(crate) fn tab_status(chat: &AgentChat) -> Option<TabStatus> {
     tab_status_for(chat.state(), chat.waiting(), chat.stopped, failed, chat.unread_done)
 }
 
-/// The conversation whose status the shown tab shows: the one in the panel, or the other one of a tab
-/// with a dedicated assistant (Main, or the dedicated one) when that is more urgent.
-fn shown_tab_chat(app: &SolveApp) -> &AgentChat {
+/// The conversations at work in, or belonging to, the tab at `index`. With one conversation shared
+/// across tabs (`agent_shared_session`), Main is in the tab its turn works on, else in the shown one; a
+/// dedicated assistant is in its own tab, and also in the linked design's tab its turn works on.
+pub(crate) fn tab_chats(app: &SolveApp, index: usize) -> impl Iterator<Item = &AgentChat> {
     let docs = &app.docs;
-    let hidden = if docs.viewing_dedicated { docs.shared_agent_chat.as_deref() } else { docs.active_tab_dedicated_chat.as_deref() };
-    hidden.filter(|chat| docs.active_dedicated_chat && urgency(tab_status(chat)) < urgency(tab_status(&app.agent_chat))).unwrap_or(&app.agent_chat)
+    let shared = app.preferences.agent_shared_session;
+    let at_work = move |chat: &AgentChat| chat.target_tab().and_then(|tab| docs.tab_index(tab)) == Some(index);
+    let main = Some(super::main_chat(app))
+        .filter(move |chat| if shared && chat.target_tab().is_some() { at_work(chat) } else { index == docs.active || at_work(chat) });
+    let shown_dedicated = if !docs.active_dedicated_chat {
+        None
+    } else if docs.viewing_dedicated {
+        Some(&app.agent_chat)
+    } else {
+        docs.active_tab_dedicated_chat.as_deref()
+    };
+    let behind = (0..docs.count())
+        .filter_map(move |i| docs.slot(i).map(|slot| (i, slot)))
+        .filter(move |(_, slot)| !shared || slot.dedicated_chat)
+        .map(|(i, slot)| (i, &slot.agent_chat));
+    main.into_iter().chain(
+        shown_dedicated
+            .into_iter()
+            .map(|chat| (docs.active, chat))
+            .chain(behind)
+            .filter(move |(i, chat)| *i == index || at_work(chat))
+            .map(|(_, chat)| chat),
+    )
 }
 
-/// The status of each open tab, indexed like the tabs. All `None` with the Assistant off. With one
-/// conversation shared across tabs (`agent_shared_session`) Main belongs to the shown tab, so its mark
-/// is not repeated; each tab with a dedicated assistant shows that one's. The shown tab may have
-/// both: the more urgent shows.
+/// The conversation whose status the tab at `index` shows: the most urgent of [`tab_chats`].
+fn tab_chat(app: &SolveApp, index: usize) -> Option<&AgentChat> {
+    tab_chats(app, index).min_by_key(|chat| urgency(tab_status(chat)))
+}
+
+/// The status of each open tab, indexed like the tabs: that of the most urgent Assistant there
+/// ([`tab_chats`]). All `None` with the Assistant off.
 pub(crate) fn tab_statuses(app: &SolveApp) -> Vec<Option<TabStatus>> {
     let count = app.docs.count();
     if !shown(app) {
         return vec![None; count];
     }
-    let shared = app.preferences.agent_shared_session;
-    (0..count)
-        .map(|index| {
-            if index == app.docs.active {
-                tab_status(shown_tab_chat(app))
-            } else {
-                app.docs.slot(index).filter(|slot| !shared || slot.dedicated_chat).and_then(|slot| tab_status(&slot.agent_chat))
-            }
-        })
-        .collect()
+    (0..count).map(|index| tab_chat(app, index).and_then(tab_status)).collect()
 }
 
 /// One tab in the [`AssistantOverview`].
@@ -132,10 +148,10 @@ pub(crate) fn assistant_overview(app: &SolveApp) -> AssistantOverview {
         if status.is_none() && !active {
             continue;
         }
-        let (session, chat) = if active {
-            (&app.session, shown_tab_chat(app))
+        let session = if active {
+            &app.session
         } else if let Some(slot) = app.docs.slot(index) {
-            (&slot.session, &slot.agent_chat)
+            &slot.session
         } else {
             continue;
         };
@@ -156,7 +172,7 @@ pub(crate) fn assistant_overview(app: &SolveApp) -> AssistantOverview {
             title: locale.given_name(&crate::documents::tab_name(app, session)),
             active,
             status,
-            stage: chat.current_stage().map(str::to_string),
+            stage: tab_chat(app, index).and_then(AgentChat::current_stage).map(str::to_string),
         });
     }
     overview.entries.sort_by_key(|e| (urgency(e.status), e.index));

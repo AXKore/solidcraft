@@ -12378,6 +12378,47 @@ fn tabs_show_their_dedicated_assistants_status_in_shared_mode() {
     assert_eq!((after[0], after[1]), (Some(TabStatus::Error), Some(TabStatus::Working)));
 }
 
+/// An Assistant that goes on in another tab is marked there: a dedicated one in its own tab too, where
+/// its conversation is, and Main only where it works.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_tab_an_assistant_works_in_shows_it() {
+    use super::tab_status::{TabStatus, assistant_overview, tab_statuses};
+    let working = Some(TabStatus::Working);
+    let (mut app, _main_script, ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    let owner = app.docs.active_tab();
+    crate::documents::open_tab_behind(&mut app, solidcraft_engine::Session::default()).unwrap();
+    crate::documents::open_tab_behind_at(&mut app, solidcraft_engine::Session::default(), 2).unwrap();
+    let (linked, other) = (app.docs.slot(1).unwrap().tab, app.docs.slot(2).unwrap().tab);
+
+    open_dedicated_chat(&mut app, None);
+    let script = Script::default();
+    app.agent_chat.backend = Some(Box::new(script.clone()));
+    app.agent_chat.state = Some(State::Ready);
+    send(&mut app, &ctx, "work on the linked design".into());
+    assert_eq!(tab_statuses(&app), [working, None, None]);
+    set_dedicated_working_tab(&mut app, owner, linked);
+    assert_eq!(tab_statuses(&app), [working, working, None], "its own tab and the one it went to");
+    switch_chat_view(&mut app, false);
+    assert_eq!(tab_statuses(&app), [working, working, None], "the same with Main in the panel");
+    crate::documents::switch(&mut app, 2);
+    assert_eq!(tab_statuses(&app), [working, working, None], "the same from a third tab");
+    assert_eq!(assistant_overview(&app).busy_tabs, 2);
+
+    // Main works in the third tab, and stays marked there when another one is shown.
+    app.agent_chat.state = Some(State::Ready);
+    send(&mut app, &ctx, "main".into());
+    assert_eq!(app.agent_chat.target_tab(), Some(other));
+    crate::documents::switch(&mut app, 1);
+    assert_eq!(tab_statuses(&app), [working, working, working]);
+
+    // Its turn over, the dedicated one is marked in its own tab only.
+    ended(&script, "");
+    poll(&mut app, &ctx);
+    assert_eq!(tab_statuses(&app), [Some(TabStatus::Done), None, working]);
+}
+
 /// Clicking `+ Dedicated` is cleanly refused when the active tab already lies inside another
 /// active dedicated assistant's subtree OR when the active tab's linked subtree already contains
 /// another dedicated tab (#25499).
