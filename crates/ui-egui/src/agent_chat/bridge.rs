@@ -1101,7 +1101,7 @@ pub(crate) fn open(app: &mut SolveApp, q: AssistantOpen) -> Result<Value, String
     let opened = !tab.dedicated_chat;
     if opened {
         let main = super::main_chat(app);
-        if main.has_active_turn() && main.target_tab() == Some(tab.tab_id) {
+        if main.has_active_turn() && main.target_tab().unwrap_or(app.docs.current_tab()) == tab.tab_id {
             return Err("assistant.open: the Main Assistant is working on that tab: wait for it to finish (`assistant.wait`) or stop it first".into());
         }
         super::open_dedicated_behind(app, tab.tab_id, agent).map_err(|conflict| match conflict {
@@ -1136,7 +1136,10 @@ pub(crate) fn close(app: &mut SolveApp, q: AssistantClose) -> Result<Value, Stri
     let mut stopped = false;
     if tab.dedicated_chat {
         let (waiting, running) = with_wait_conversation(app, tab, WaitConversation::Dedicated, |chat, _| {
-            (!chat.pending.is_empty() || !chat.input.trim().is_empty() || chat.files() > 0, chat.state() == State::Busy)
+            (
+                !chat.pending.is_empty() || chat.queued.is_some() || !chat.input.trim().is_empty() || chat.files() > 0,
+                matches!(chat.state(), State::Busy | State::Starting),
+            )
         })
         .ok_or_else(gone)?;
         if waiting {
@@ -3015,6 +3018,64 @@ mod tests {
         assert_eq!(none["closed"], false, "{none}");
         send_to(&mut app, &ctx, None, "main again").expect("Main is as before");
         assert_eq!(main_probe.calls(), ["prompt: main again"]);
+    }
+
+    /// Closing also refuses a prompt waiting for the agent to start (`queued`) or attached files,
+    /// and reports `stopped: true` when closing a dedicated assistant that is still `Starting`.
+    #[test]
+    fn close_refuses_queued_prompt_and_files_and_stops_starting_assistant() {
+        let (mut app, _main_probe, ctx) = fixture();
+        app.preferences.agent_shared_session = true;
+        app.session.doc_mut().name = "Shown".into();
+        let _ = tab_behind(&mut app, "Behind", None);
+        let _behind_probe = open_ready(&mut app, doc("Behind"), 1);
+
+        // A prompt queued while starting (`chat.queued.is_some()`) is kept.
+        behind(&mut app).state = Some(State::Starting);
+        let req = AssistantSend { prompt: "start work".into(), document: doc("Behind"), conversation: Some(ConversationParam::Dedicated) };
+        let held = send(&mut app, &ctx, req).expect("held while starting");
+        assert_eq!(held["status"], "waiting_for_agent", "{held}");
+        assert!(behind(&mut app).queued.is_some());
+        let kept = close(&mut app, AssistantClose { document: doc("Behind") }).expect_err("a startup-queued message");
+        assert!(kept.contains("wait in that dedicated assistant"), "{kept}");
+        assert!(app.docs.slot(1).unwrap().dedicated_chat, "dedicated assistant stays open");
+        behind(&mut app).queued = None;
+
+        // An attached file (`chat.files() > 0`) is also kept.
+        behind(&mut app).attachments.push(super::super::attach::Attachment::imported("part.step".into()));
+        let kept = close(&mut app, AssistantClose { document: doc("Behind") }).expect_err("an attached file");
+        assert!(kept.contains("wait in that dedicated assistant"), "{kept}");
+        assert!(app.docs.slot(1).unwrap().dedicated_chat, "dedicated assistant stays open");
+        behind(&mut app).attachments.clear();
+
+        // Closing while `State::Starting` reports `stopped: true`.
+        let closed = close(&mut app, AssistantClose { document: doc("Behind") }).unwrap();
+        assert_eq!((&closed["closed"], &closed["stopped"]), (&json!(true), &json!(true)), "{closed}");
+        assert_eq!(closed["document_id"], closed["document"], "{closed}");
+        assert!(!app.docs.slot(1).unwrap().dedicated_chat && behind(&mut app).backend.is_none());
+    }
+
+    /// `assistant.open` also refuses on the shown tab when Main has an active turn with no explicit
+    /// `target_tab` (it falls back to the shown tab).
+    #[test]
+    fn open_refuses_shown_tab_when_main_turn_has_no_target_tab() {
+        let (mut app, _probe, ctx) = fixture();
+        app.preferences.agent_shared_session = true;
+        app.session.doc_mut().name = "Shown".into();
+        let _ = tab_behind(&mut app, "Behind", None);
+        send_to(&mut app, &ctx, None, "busy").unwrap();
+        let turn = app.agent_chat.turn.as_mut().expect("active turn");
+        turn.target_tab = None;
+        assert!(app.agent_chat.has_active_turn() && app.agent_chat.target_tab().is_none());
+
+        let err = open(&mut app, AssistantOpen::default()).expect_err("Main works on the shown tab");
+        assert!(err.contains("Main Assistant is working on that tab"), "{err}");
+        assert_eq!(crate::agent_chat::dedicated_count(&app), 0);
+
+        // A tab behind is not affected by Main's untargeted turn on the shown tab.
+        let bg = open(&mut app, AssistantOpen { document: doc("Behind"), agent: None }).expect("behind tab may open");
+        assert_eq!(bg["opened"], true, "{bg}");
+        assert_eq!(crate::agent_chat::dedicated_count(&app), 1);
     }
 
     /// `assistant.open` refuses without changing anything: with a conversation per tab, for an unknown
