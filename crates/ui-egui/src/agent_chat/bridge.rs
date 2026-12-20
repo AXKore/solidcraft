@@ -3142,7 +3142,7 @@ mod tests {
         assert!(err.contains(&expected), "{err}");
         assert_eq!(super::super::open_dedicated_assistant_count(&app), max);
 
-        let extra_idx = (1..=max).find(|&idx| app.docs.slot(idx).is_some_and(|s| s.session.doc().name == "Extra")).expect("extra index");
+        let extra_idx = (1..=max).find(|&idx| app.docs.slot(idx).is_some_and(|s| s.session.doc.name == "Extra")).expect("extra index");
         crate::documents::switch(&mut app, extra_idx);
         app.status = None;
         crate::agent_chat::open_dedicated_chat(&mut app, None);
