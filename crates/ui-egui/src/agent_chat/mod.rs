@@ -3107,6 +3107,7 @@ pub(crate) fn check_dedicated_path_write(app: &SolveApp, owner_tab: u64, path: &
 }
 
 /// Why a tab may not own a dedicated assistant: another tab's one already works on its linked designs.
+#[derive(Debug)]
 pub(crate) enum DedicatedConflict {
     /// The tab's design is one of those the named tab's dedicated assistant works on.
     Inside(String),
