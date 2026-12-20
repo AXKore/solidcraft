@@ -6870,7 +6870,7 @@ fn assistant_tools_have_narrow_schemas_and_no_approval_tool() {
 /// says it is a tool.
 #[test]
 fn assistant_tools_are_not_batch_steps() {
-    for name in crate::ASSISTANT_TOOLS.iter().copied() {
+    for name in crate::ASSISTANT_TOOLS {
         let mut s = server();
         let r = raw_tool(&mut s, "batch", json!({"commands": [{"command": name}]}));
         assert_eq!(r["result"]["isError"], json!(true), "{name}: {r}");
