@@ -5411,7 +5411,7 @@ struct TabStructuralKey {
     document_id: String,
     path: Option<String>,
     doc_name: String,
-    name_matches_saved: bool,
+    save_as_name: String,
     raw_links: Vec<(u64, String)>,
 }
 
@@ -5430,7 +5430,7 @@ impl TabStructuralKey {
             document_id: session.document_id.clone(),
             path: session.path.clone(),
             doc_name: session.doc.name.clone(),
-            name_matches_saved: session.doc.name == session.saved.name,
+            save_as_name: session.save_as_name(),
             raw_links,
         }
     }
@@ -5441,7 +5441,7 @@ impl TabStructuralKey {
             && self.document_id == session.document_id
             && self.path == session.path
             && self.doc_name == session.doc.name
-            && self.name_matches_saved == (session.doc.name == session.saved.name)
+            && self.save_as_name == session.save_as_name()
             && self.raw_links.iter().map(|(c, p)| (*c, p.as_str())).eq(session
                 .doc
                 .links
