@@ -5499,7 +5499,7 @@ fn same_path_if_allowed(a: &str, b: &str, context: Option<&str>) -> bool {
     }
     solidcraft_engine::io::vfs::design_path_refusal(a, context).is_none()
         && solidcraft_engine::io::vfs::design_path_refusal(b, context).is_none()
-        && crate::documents::same_path(a, b)
+        && solidcraft_engine::io::vfs::same_path_text(a, b)
 }
 
 #[derive(Clone)]
