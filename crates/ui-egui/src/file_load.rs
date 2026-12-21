@@ -1245,6 +1245,13 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> Option<Result<(), String
         return match reused {
             Ok(None) => None,
             Ok(Some(idx)) => {
+                if let Some(owner_tab) = crate::agent_chat::dedicated_owner_tab_for_turn(app, request.chat_turn.as_ref())
+                    && !crate::agent_chat::tab_index_in_dedicated_subtree(app, owner_tab, idx)
+                {
+                    let err = crate::agent_chat::dedicated_confinement_refusal("doc.open");
+                    request.answer(Err(err.clone()));
+                    return Some(Err(err));
+                }
                 if let Some(tab_id) = crate::documents::tab_id_at_index(app, idx) {
                     crate::agent_chat::retarget_dedicated_turn(app, request.chat_turn.as_ref(), tab_id);
                 }
