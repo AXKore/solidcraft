@@ -2806,7 +2806,10 @@ pub(crate) fn assistant_follows_opened_tabs(app: &SolveApp, dedicated_owner: Opt
 /// Whether `turn` (or the currently dispatching synchronous tool caller) follows opened/activated
 /// tabs.
 pub(crate) fn turn_follows_opened_tabs(app: &SolveApp, turn: Option<&Arc<std::sync::atomic::AtomicBool>>) -> bool {
-    let dedicated_owner = dedicated_owner_tab_for_turn(app, turn).or_else(|| active_tool_caller_dedicated_owner(app));
+    let dedicated_owner = match turn {
+        Some(turn) => dedicated_owner_tab_for_turn(app, Some(turn)),
+        None => active_tool_caller_dedicated_owner(app),
+    };
     assistant_follows_opened_tabs(app, dedicated_owner)
 }
 

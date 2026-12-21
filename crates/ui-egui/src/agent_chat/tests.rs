@@ -14482,7 +14482,8 @@ fn multi_assistant_follow_is_exclusive_across_dedicated_and_main_and_resets_on_c
     assert_eq!(main_act["result"]["background"], true, "{main_act}");
     assert_eq!(app.docs.current_tab(), main_tab, "Main must not steal active tab");
 
-    // Dedicated #2 stays behind on document.activate and doc.open (reuse_path_read_only).
+    // Dedicated #2 stays behind on document.activate, doc.open (file_load::reuse_open), and
+    // direct reuse_path_read_only.
     let ded2_act = pump_and_drain_reply(
         &mut app,
         &ctx,
@@ -14493,6 +14494,7 @@ fn multi_assistant_follow_is_exclusive_across_dedicated_and_main_and_resets_on_c
     assert_eq!(app.docs.current_tab(), main_tab, "Dedicated #2 must not steal active tab on activate");
     assert_eq!(dedicated_working_tab(&app, owner2), Some(p2_tab));
 
+    let tabs_before_reuse = app.docs.count();
     let ded2_reuse = pump_and_drain_reply(
         &mut app,
         &ctx,
@@ -14500,6 +14502,20 @@ fn multi_assistant_follow_is_exclusive_across_dedicated_and_main_and_resets_on_c
     );
     assert_eq!(ded2_reuse["ok"], true, "{ded2_reuse}");
     assert_eq!(app.docs.current_tab(), main_tab, "Dedicated #2 must not steal active tab on reuse doc.open");
+    assert_eq!(app.docs.count(), tabs_before_reuse, "reuse doc.open must not open a duplicate tab");
+    assert_eq!(dedicated_working_tab(&app, owner2), Some(p2_tab));
+
+    set_dedicated_working_tab(&mut app, owner2, owner2);
+    let ded2_turn = dedicated_chat_for_owner(&app, owner2).unwrap().active_turn();
+    let p2_str = p2_path.to_string_lossy();
+    let reused = solidcraft_engine::io::vfs::scoped(Some(solidcraft_engine::io::vfs::PathScope::new([dir.clone()])), || {
+        with_tool_request(&mut app, ded2_turn.as_ref(), |app| crate::documents::reuse_path_read_only(app, &p2_str, false))
+    })
+    .unwrap();
+    assert!(reused, "reuse_path_read_only must reuse the already-open tab");
+    assert_eq!(app.docs.current_tab(), main_tab, "Dedicated #2 must stay behind in reuse_path_read_only");
+    assert_eq!(app.docs.count(), tabs_before_reuse);
+    assert_eq!(dedicated_working_tab(&app, owner2), Some(p2_tab));
 
     // Dedicated #1 follows document.activate, reuse doc.open, and fresh doc.open.
     let ded1_act = pump_and_drain_reply(

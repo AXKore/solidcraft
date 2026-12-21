@@ -3029,7 +3029,8 @@ pub(crate) fn reuse_path_read_only(app: &mut SolveApp, path: &str, read_only: bo
         .flatten()
         .filter(|&owner_tab| crate::agent_chat::assistant_follows_opened_tabs(app, Some(owner_tab)));
     switch(app, index);
-    if let Some(owner_tab) = followed_dedicated
+    if app.docs.active == index
+        && let Some(owner_tab) = followed_dedicated
         && let Some(tab_id) = target_tab
     {
         crate::agent_chat::set_dedicated_working_tab(app, owner_tab, tab_id);
@@ -3315,8 +3316,10 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
     }
     let tool_turn = crate::agent_chat::dispatching_turn(app);
     let from_assistant = tool_turn.is_some() || app.agent_chat.following_document;
-    let dedicated_owner = crate::agent_chat::dedicated_owner_tab_for_turn(app, tool_turn.as_ref())
-        .or_else(|| crate::agent_chat::active_tool_caller_dedicated_owner(app));
+    let dedicated_owner = match tool_turn.as_ref() {
+        Some(turn) => crate::agent_chat::dedicated_owner_tab_for_turn(app, Some(turn)),
+        None => crate::agent_chat::active_tool_caller_dedicated_owner(app),
+    };
     if from_assistant && !crate::agent_chat::assistant_follows_opened_tabs(app, dedicated_owner) {
         open_tab_behind(app, Session::default())?;
         let at = app.docs.active + 1;
@@ -3363,6 +3366,15 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
     let at = app.docs.active;
     match app.run(id, params) {
         Ok(mut reply) => {
+            if let Some(owner_tab) = dedicated_owner
+                && app.docs.active == at
+            {
+                let new_tab_id = app.docs.active_tab();
+                if let Some(turn) = tool_turn.as_ref() {
+                    crate::agent_chat::record_dedicated_opened_tab(app, turn, new_tab_id);
+                }
+                crate::agent_chat::set_dedicated_working_tab(app, owner_tab, new_tab_id);
+            }
             if id == "file.new"
                 && let Some(reply) = reply.as_object_mut()
             {

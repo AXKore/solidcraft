@@ -1227,7 +1227,7 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> Option<Result<(), String
     if request.kind != Kind::Open || request.plugin_import {
         return None;
     }
-    if request.dedicated_background {
+    if request.dedicated_background && !crate::agent_chat::turn_follows_opened_tabs(app, request.chat_turn.as_ref()) {
         let reused: std::result::Result<Option<usize>, String> = solidcraft_engine::io::vfs::scoped(request.scope.clone(), || {
             solidcraft_engine::io::vfs::check(&request.path).map_err(|e| e.to_string())?;
             let only_auto_verify =
