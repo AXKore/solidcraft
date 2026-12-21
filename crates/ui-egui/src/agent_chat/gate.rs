@@ -66,16 +66,25 @@ const METHODS: &[&str] = &[
     "mcp.options",
 ];
 
-/// Orchestration methods available only to the shared Main in-app Assistant (when
+/// Read-only orchestration methods available only to the shared Main in-app Assistant (when
 /// `agent_shared_session` is on). Dedicated assistants and per-tab conversations are always refused.
+pub const ORCHESTRATOR_READ_METHODS: &[&str] = &["assistant.list", "assistant.read", "assistant.wait"];
+
+/// Mutating orchestration methods available only to the shared Main in-app Assistant (when
+/// `agent_shared_session` is on). Subject to Plan mode, Ask mode, `edits_ask`, and `turn.changes`
+/// limits just like mutating CAD commands.
+pub const ORCHESTRATOR_MUTATING_METHODS: &[&str] =
+    &["assistant.open", "assistant.close", "assistant.send", "assistant.stop", "assistant.reset", "assistant.switch"];
+
+/// All orchestration methods available only to the shared Main in-app Assistant.
 /// Human-in-the-window approval methods do not exist here.
 pub const ORCHESTRATOR_METHODS: &[&str] = &[
     "assistant.list",
+    "assistant.read",
+    "assistant.wait",
     "assistant.open",
     "assistant.close",
     "assistant.send",
-    "assistant.read",
-    "assistant.wait",
     "assistant.stop",
     "assistant.reset",
     "assistant.switch",
@@ -84,6 +93,11 @@ pub const ORCHESTRATOR_METHODS: &[&str] = &[
 /// Whether `method` is an assistant orchestration bridge method.
 pub fn is_orchestrator_method(method: &str) -> bool {
     ORCHESTRATOR_METHODS.contains(&method)
+}
+
+/// Whether `method` is a mutating assistant orchestration bridge method.
+pub fn is_mutating_orchestrator_method(method: &str) -> bool {
+    ORCHESTRATOR_MUTATING_METHODS.contains(&method)
 }
 
 /// Commands the window answers itself, with no engine entry (`control.rs`, `execute`).
@@ -523,8 +537,9 @@ pub fn request_as(method: &str, params: &Value, undo_left: usize, reach: Reach) 
 }
 
 /// [`request_as`] for an in-app Assistant caller: when `allow_orchestrator` is true (Main
-/// assistant in shared-session mode only), [`ORCHESTRATOR_METHODS`] are allowed without counting
-/// as CAD design changes.
+/// assistant in shared-session mode only), [`ORCHESTRATOR_READ_METHODS`] run with `change: false`
+/// and [`ORCHESTRATOR_MUTATING_METHODS`] run with `change: true` so Plan mode, Ask mode,
+/// `edits_ask`, and turn limits apply.
 pub fn request_for_chat(method: &str, params: &Value, undo_left: usize, reach: Reach, allow_orchestrator: bool) -> Verdict {
     // A method's params are read as named fields too (a list fills them in order): any other
     // shape would get past every check below that reads a field by name.
@@ -534,6 +549,9 @@ pub fn request_for_chat(method: &str, params: &Value, undo_left: usize, reach: R
     let orchestrator = allow_orchestrator && is_orchestrator_method(method);
     if !METHODS.contains(&method) && !orchestrator && !(method == "ui.help" && params.get("item").is_none_or(Value::is_null)) {
         return Verdict::Refuse(format!("`{method}` is not available in the agent chat"));
+    }
+    if orchestrator {
+        return Verdict::Run { change: is_mutating_orchestrator_method(method) };
     }
     match method {
         "engine.execute" => {
@@ -1536,14 +1554,17 @@ mod tests {
                     matches!(request_for_chat(method, &json!({}), 0, reach, false), Verdict::Refuse(_)),
                     "allow_orchestrator=false refused {reach:?} {method}"
                 );
-                assert_eq!(
-                    request_for_chat(method, &json!({}), 0, reach, true),
-                    Verdict::Run { change: false },
-                    "allow_orchestrator=true runs without counting as CAD change: {reach:?} {method}"
-                );
+                let expected = Verdict::Run { change: is_mutating_orchestrator_method(method) };
+                assert_eq!(request_for_chat(method, &json!({}), 0, reach, true), expected, "allow_orchestrator=true: {reach:?} {method}");
             }
             // Non-object params are still refused even for Main orchestrator.
             assert!(matches!(request_for_chat(method, &json!([]), 0, Reach::OwnFiles, true), Verdict::Refuse(_)), "list params refused {method}");
+        }
+        for method in ORCHESTRATOR_READ_METHODS {
+            assert_eq!(request_for_chat(method, &json!({}), 0, Reach::OwnFiles, true), Verdict::Run { change: false }, "{method}");
+        }
+        for method in ORCHESTRATOR_MUTATING_METHODS {
+            assert_eq!(request_for_chat(method, &json!({}), 0, Reach::OwnFiles, true), Verdict::Run { change: true }, "{method}");
         }
         // Human-in-the-window approval methods stay refused for every caller.
         for forbidden in ["assistant.approve", "assistant.permission"] {

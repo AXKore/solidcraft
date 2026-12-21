@@ -450,7 +450,10 @@ fn agents_json(app: &SolveApp, entries: &[agents::Entry]) -> Vec<Value> {
             if let Some(saved) = app.preferences.agent_models.get(&entry.id) {
                 push_model(saved, saved, "");
             }
-            if let Some(allowed) = app.preferences.agent_visible_models.get(&entry.id) {
+            if let Some(allowed) = app.preferences.agent_visible_models.get(&entry.id)
+                && !allowed.is_empty()
+            {
+                models.retain(|(id, _, _)| allowed.iter().any(|a| a.trim() == id));
                 for id in allowed {
                     push_model(id, id, "");
                 }
@@ -995,13 +998,19 @@ pub(crate) fn send(app: &mut SolveApp, ctx: &egui::Context, chat_turn: Option<&T
             WaitConversation::PerTab if tab.active => connect_active(app, ctx),
             WaitConversation::PerTab => connect_background(app, tab.index, ctx),
         }
-        if let Err(err) =
-            with_resolved_conversation(app, tab, conversation, target, shared, |chat, _| retract_if_failed(chat, at)).ok_or_else(gone)?
-        {
-            if was_yielded {
-                set_dedicated_yielded(app, tab, true);
+        let failed_or_off = with_resolved_conversation(app, tab, conversation, target, shared, |chat, _| {
+            retract_if_failed(chat, at).map(|()| chat.state() == State::Off)
+        })
+        .ok_or_else(gone)?;
+        match failed_or_off {
+            Err(err) => {
+                if was_yielded {
+                    set_dedicated_yielded(app, tab, true);
+                }
+                return Err(err);
             }
-            return Err(err);
+            Ok(true) if was_yielded => set_dedicated_yielded(app, tab, true),
+            Ok(_) => {}
         }
     }
     let now = tabs(app);
@@ -1411,12 +1420,25 @@ pub(crate) fn open(app: &mut SolveApp, chat_turn: Option<&TurnToken>, q: Assista
                 );
             }
             with_dedicated_and_prefs(app, tab, |chat, preferences| {
-                chat.requested_model = Some(model);
                 if chat.backend.is_some() && chat.state() == State::Ready {
+                    if chat.config_pending {
+                        return Err("assistant.open: that tab's dedicated assistant is updating its configuration: try again once it finishes".into());
+                    }
+                    let listed = chat.models.iter().any(|m| m.id == model);
+                    if !listed && !chat.custom_models_accepted() {
+                        return Err(format!(
+                            "assistant.open: model `{}` is not listed by that tab's dedicated assistant and it does not accept custom models",
+                            clip(&model, 80)
+                        ));
+                    }
+                    chat.requested_model = Some(model);
                     super::apply_saved_model_on(chat, preferences);
+                } else {
+                    chat.requested_model = Some(model);
                 }
+                Ok(())
             })
-            .ok_or_else(gone)?;
+            .ok_or_else(gone)??;
         }
     }
     let shared = app.preferences.agent_shared_session;
@@ -1447,13 +1469,15 @@ pub(crate) fn switch(app: &mut SolveApp, chat_turn: Option<&TurnToken>, q: Assis
     }
     match q.conversation {
         ConversationParam::Main => {
-            let (busy, turn) = with_wait_conversation(app, tab, WaitConversation::Dedicated, |chat, _| {
-                (matches!(chat.state(), State::Busy | State::Starting), chat.active_turn())
+            let (blocked, turn) = with_wait_conversation(app, tab, WaitConversation::Dedicated, |chat, _| {
+                let busy = matches!(chat.state(), State::Busy | State::Starting);
+                let waiting = !chat.held.is_empty() || chat.waiting() > 0 || chat.queued.is_some() || !chat.pending.is_empty();
+                (busy || waiting, chat.active_turn())
             })
             .ok_or_else(gone)?;
-            if busy || dedicated_has_chat_work(app, tab, turn.as_ref()) {
+            if blocked || dedicated_has_chat_work(app, tab, turn.as_ref()) {
                 return Err(
-                    "assistant.switch: that tab's dedicated assistant is busy: wait for it to finish (`assistant.wait`) or stop it before switching to `main`"
+                    "assistant.switch: that tab's dedicated assistant is busy or has waiting approvals or queued messages: wait for it to finish (`assistant.wait`) or clear them before switching to `main`"
                         .into(),
                 );
             }
@@ -1688,6 +1712,10 @@ fn eval_wait(app: &mut SolveApp, target: &WaitTarget, timed_out: bool) -> Option
                         let snapshot_own = own || *conversation == WaitConversation::SharedMain;
                         let awaiting = snapshot_own && chat.waiting() > 0;
                         let mut row = info(chat, session, tab, shared, snapshot_own, &entries, &default_agent);
+                        // Keep `model` reserved for the CAD `model_summary` snapshot in `assistant.read`/`assistant.wait`.
+                        if let Some(o) = row.as_object_mut() {
+                            o.remove("model");
+                        }
                         put(&mut row, "closed", json!(false));
                         put(&mut row, "awaiting_approval", json!(awaiting));
                         if *include_model_summary {
@@ -3538,13 +3566,13 @@ mod tests {
         assert_eq!(entry["default_model"], "qwen-medium");
         assert_eq!(entry["custom_models_accepted"], true);
         let model_ids: Vec<&str> = entry["models"].as_array().unwrap().iter().filter_map(|m| m["id"].as_str()).collect();
-        assert!(
-            model_ids.contains(&"qwen-small")
-                && model_ids.contains(&"qwen-large")
-                && model_ids.contains(&"qwen-medium")
-                && model_ids.contains(&"qwen-custom"),
-            "{entry}"
-        );
+        assert_eq!(model_ids, ["qwen-custom"], "non-empty agent_visible_models filters as allowlist: {entry}");
+
+        // Without `agent_visible_models`, all cached and configured models are returned.
+        app.preferences.agent_visible_models.remove("api-1");
+        let listed_all = list(&mut app).expect("list all succeeds");
+        let all_ids: Vec<&str> = listed_all["agents"][0]["models"].as_array().unwrap().iter().filter_map(|m| m["id"].as_str()).collect();
+        assert!(all_ids.contains(&"qwen-small") && all_ids.contains(&"qwen-large") && all_ids.contains(&"qwen-medium"), "{listed_all}");
 
         let tab = &listed["tabs"][0];
         assert_eq!(tab["agent"], "api-1");
@@ -3632,6 +3660,23 @@ mod tests {
         )
         .expect_err("different agent refused");
         assert!(diff_agent.contains("runs another agent"), "{diff_agent}");
+
+        // Refuses updating model while config update is pending, without mutating `requested_model`.
+        behind(&mut app).config_pending = true;
+        let pending_err =
+            super::open(&mut app, main_turn.as_ref(), AssistantOpen { document: doc("Child"), agent: None, model: Some("model-fast".into()) })
+                .expect_err("config_pending model update refused");
+        assert!(pending_err.contains("updating its configuration"), "{pending_err}");
+        assert_eq!(behind(&mut app).requested_model.as_deref(), Some("model-ultra"));
+        behind(&mut app).config_pending = false;
+
+        // Refuses unlisted model when agent does not accept custom models, without mutating `requested_model`.
+        behind(&mut app).models.clear();
+        let unlisted_err =
+            super::open(&mut app, main_turn.as_ref(), AssistantOpen { document: doc("Child"), agent: None, model: Some("not-listed".into()) })
+                .expect_err("unlisted model refused when custom models unsupported");
+        assert!(unlisted_err.contains("does not accept custom models"), "{unlisted_err}");
+        assert_eq!(behind(&mut app).requested_model.as_deref(), Some("model-ultra"));
 
         // Refuses updating model while dedicated assistant is busy.
         behind(&mut app).state = Some(State::Busy);
@@ -3820,6 +3865,31 @@ mod tests {
             slot.agent_chat.state = Some(State::Ready);
         }
 
+        // Held approvals, unanswered permission prompts, queued startup prompts, and pending follow-ups
+        // all block `assistant.switch` to `"main"`.
+        let (held_req, _held_rx) = ControlRequest::new("engine.execute", json!({"command": "file.save"}));
+        behind(&mut app).held.push(super::super::Held { id: 1, req: held_req, since: 0.0, review: None });
+        assert!(switch(&mut app, AssistantSwitch { document: doc("Child"), conversation: ConversationParam::Main }).is_err());
+        behind(&mut app).held.clear();
+
+        behind(&mut app).items.push(Item::Permission { key: 9, title: "Allow?".into(), options: Vec::new(), answer: None, plan: None });
+        assert!(switch(&mut app, AssistantSwitch { document: doc("Child"), conversation: ConversationParam::Main }).is_err());
+        behind(&mut app).items.pop();
+
+        behind(&mut app).queued = Some(("queued prompt".into(), false, None, Vec::new()));
+        assert!(switch(&mut app, AssistantSwitch { document: doc("Child"), conversation: ConversationParam::Main }).is_err());
+        behind(&mut app).queued = None;
+
+        behind(&mut app).pending.push(Pending {
+            text: "pending".into(),
+            image: false,
+            context: Chips::default(),
+            files: Vec::new(),
+            quotes: Vec::new(),
+        });
+        assert!(switch(&mut app, AssistantSwitch { document: doc("Child"), conversation: ConversationParam::Main }).is_err());
+        behind(&mut app).pending.clear();
+
         // Before yielding: Main is write-locked on Child AND on `component.update_links` in ParentAsm.
         let lock_ctx = super::super::LockContext::from_app(&app, asm_tab, &app.session, None);
         let (upd_req, _upd_rx) = ControlRequest::new("engine.execute", json!({"command": "component.update_links", "params": {}}));
@@ -3853,13 +3923,53 @@ mod tests {
         assert!(!app.docs.viewing_dedicated);
         assert_eq!(app.docs.current_tab(), child_tab);
 
-        // Switching back to "dedicated" while Main is working on Child is refused.
+        // Switching back to "dedicated" (bridge or UI) while Main is working on Child is refused.
         send_to(&mut app, &ctx, None, "main editing child").unwrap();
         let blocked = switch(&mut app, AssistantSwitch { document: doc("Child"), conversation: ConversationParam::Dedicated })
             .expect_err("refused while Main works on Child");
         assert!(blocked.contains("Main Assistant is working on that tab"), "{blocked}");
+        super::super::switch_chat_view(&mut app, true);
+        assert!(app.docs.active_dedicated_yielded_to_main && !app.docs.viewing_dedicated, "UI switch refused while Main works on tab");
+        assert!(app.status.as_ref().is_some_and(|(_, _, is_err)| *is_err));
         super::super::end_turn(&mut app);
         app.agent_chat.state = Some(State::Ready);
+
+        // UI `switch_chat_view(app, true)` clears the yield flag and re-acquires the write lock.
+        super::super::switch_chat_view(&mut app, true);
+        assert!(!app.docs.active_dedicated_yielded_to_main && app.docs.viewing_dedicated);
+        let yielded_ui = switch(&mut app, AssistantSwitch { document: doc("Child"), conversation: ConversationParam::Main }).unwrap();
+        assert_eq!(yielded_ui["dedicated_yielded_to_main"], true);
+
+        // Defense-in-depth: tool calls and approvals on a yielded dedicated turn are refused.
+        let active_tab = app.docs.current_tab();
+        let (yielded_req, _yielded_rx) = ControlRequest::new("engine.execute", json!({"command": "solid.box"}));
+        let mut yielded_req = yielded_req;
+        let (fake_turn, saved_backend) = {
+            let SolveApp { docs, session, .. } = &mut app;
+            let d = docs.active_tab_dedicated_chat.as_deref_mut().expect("parked dedicated");
+            let saved = d.backend.take();
+            super::super::start_turn_with_on(d, session, Some(active_tab), "fake".into(), false, None, Vec::new(), None, None);
+            (d.active_turn().expect("fake turn"), saved)
+        };
+        yielded_req.chat_turn = Some(fake_turn);
+        assert!(super::super::refuse_dedicated_locked_request(&mut app, &yielded_req).is_some_and(|e| e.contains("yielded its tab to Main")));
+        let y_ctx = super::super::LockContext::from_app(&app, active_tab, &app.session, Some(active_tab));
+        assert!(
+            super::super::check_dedicated_confinement(&y_ctx, &app.session, &Default::default(), &yielded_req)
+                .is_some_and(|e| e.contains("yielded its tab to Main"))
+        );
+        if let Some(d) = app.docs.active_tab_dedicated_chat.as_deref_mut() {
+            d.turn = None;
+            d.state = Some(State::Ready);
+            d.backend = saved_backend;
+        }
+        app.agent_chat.dedicated = true;
+        let (ap_req, _ap_rx) = ControlRequest::new("engine.execute", json!({"command": "file.save"}));
+        app.agent_chat.held.push(super::super::Held { id: 42, req: ap_req, since: 0.0, review: None });
+        super::super::approve_with(&mut app, 42, true, "test");
+        assert_eq!(app.agent_chat.held.len(), 1, "approval stays held while yielded");
+        app.agent_chat.held.clear();
+        app.agent_chat.dedicated = false;
 
         // Switching back to "dedicated" restores write lock and sets `viewing_dedicated = true` on active tab.
         let restored = switch(&mut app, AssistantSwitch { document: doc("Child"), conversation: ConversationParam::Dedicated }).expect("re-acquires");
@@ -3911,7 +4021,7 @@ mod tests {
         let (opt_req, opt_rx) = ControlRequest::new("mcp.options", json!({}));
         main_tx.send(opt_req).unwrap();
         // Main calling `assistant.open` on a dedicated-locked tab bypasses `check_main_write_lock`,
-        // does not increment `turn.changes`, and routes to `document_routed_held`.
+        // counts as a mutating turn change, and routes to `document_routed_held`.
         let (open_req, open_rx) = ControlRequest::new("assistant.open", json!({"document": "Child"}));
         main_tx.send(open_req).unwrap();
         let mut bg_held = std::collections::VecDeque::new();
@@ -3934,7 +4044,81 @@ mod tests {
         assert!(open_rx.try_recv().is_err(), "orchestrator request forwarded, not refused");
         assert_eq!(doc_held.len(), 1, "routed to foreground document queue");
         assert!(bg_held.is_empty());
-        assert_eq!(app.agent_chat.turn.as_ref().map(|t| t.changes), Some(0));
+        assert_eq!(app.agent_chat.turn.as_ref().map(|t| t.changes), Some(1));
+
+        // Plan mode refuses mutating `assistant.*` while read-only `assistant.list`/`assistant.read` still run.
+        doc_held.clear();
+        app.agent_chat.mode = "plan".into();
+        let (send_req, send_rx) = ControlRequest::new("assistant.send", json!({"document": "Child", "prompt": "go"}));
+        let (open_req, open_rx) = ControlRequest::new("assistant.open", json!({"document": "Child"}));
+        let (list_req, list_rx) = ControlRequest::new("assistant.list", json!({}));
+        main_tx.send(send_req).unwrap();
+        main_tx.send(open_req).unwrap();
+        main_tx.send(list_req).unwrap();
+        super::super::pump_tools_for(
+            &mut app.agent_chat,
+            &mut app.session,
+            &app.preferences,
+            &app.policy,
+            &mut bg_held,
+            Some(&mut fg_held),
+            Some(&mut doc_held),
+            false,
+            Some(&lock_ctx),
+        );
+        assert!(send_rx.try_recv().unwrap()["error"].as_str().is_some_and(|e| e.contains("plan mode")));
+        assert!(open_rx.try_recv().unwrap()["error"].as_str().is_some_and(|e| e.contains("plan mode")));
+        assert!(list_rx.try_recv().is_err(), "read-only assistant.list allowed in plan mode");
+        assert_eq!(doc_held.len(), 1);
+        app.agent_chat.mode.clear();
+
+        // Ask mode holds mutating `assistant.*` for approval while read-only `assistant.read` runs immediately.
+        doc_held.clear();
+        app.preferences.ai_permissions = agents::Mode::Ask;
+        let (send_req, send_rx) = ControlRequest::new("assistant.send", json!({"document": "Child", "prompt": "go"}));
+        let (read_req, read_rx) = ControlRequest::new("assistant.read", json!({"document": "Child"}));
+        main_tx.send(send_req).unwrap();
+        main_tx.send(read_req).unwrap();
+        super::super::pump_tools_for(
+            &mut app.agent_chat,
+            &mut app.session,
+            &app.preferences,
+            &app.policy,
+            &mut bg_held,
+            Some(&mut fg_held),
+            Some(&mut doc_held),
+            false,
+            Some(&lock_ctx),
+        );
+        assert!(send_rx.try_recv().is_err());
+        assert_eq!(app.agent_chat.held.len(), 1, "mutating assistant.send held in Ask mode");
+        assert!(read_rx.try_recv().is_err());
+        assert_eq!(doc_held.len(), 1, "read-only assistant.read forwarded in Ask mode");
+        app.agent_chat.held.clear();
+        app.preferences.ai_permissions = agents::Mode::Edits;
+
+        // Turn changes limit applies to mutating `assistant.*` while read-only `assistant.list` still runs.
+        doc_held.clear();
+        app.preferences.agent_chat_turn_limit = 1;
+        let (send_req, send_rx) = ControlRequest::new("assistant.send", json!({"document": "Child", "prompt": "over limit"}));
+        let (list_req, list_rx) = ControlRequest::new("assistant.list", json!({}));
+        main_tx.send(send_req).unwrap();
+        main_tx.send(list_req).unwrap();
+        super::super::pump_tools_for(
+            &mut app.agent_chat,
+            &mut app.session,
+            &app.preferences,
+            &app.policy,
+            &mut bg_held,
+            Some(&mut fg_held),
+            Some(&mut doc_held),
+            false,
+            Some(&lock_ctx),
+        );
+        assert!(send_rx.try_recv().unwrap()["error"].as_str().is_some_and(|e| e.contains("limit of 1 changes")));
+        assert!(list_rx.try_recv().is_err());
+        assert_eq!(doc_held.len(), 1);
+        app.preferences.agent_chat_turn_limit = 0;
 
         // In per-tab mode, Main gets `in_app_assistant: true` and `assistant.*` is refused.
         app.preferences.agent_shared_session = false;
@@ -3969,5 +4153,55 @@ mod tests {
         let refused = list_rx.try_recv().unwrap();
         assert_eq!(refused["ok"], false, "{refused}");
         assert!(refused["error"].as_str().is_some_and(|e| e.contains("not allowed in a dedicated tab assistant")), "{refused}");
+    }
+
+    #[test]
+    fn wait_many_reserves_model_key_for_model_summary() {
+        let (mut app, _probe, ctx) = fixture();
+        app.session.doc_mut().name = "Alpha".into();
+        app.agent_chat.model = "llm-secret".into();
+        let _ = tab_behind(&mut app, "Beta", None);
+        behind(&mut app).model = "llm-beta".into();
+        let docs = Some(vec![IdOrName::Name("Alpha".into()), IdOrName::Name("Beta".into())]);
+
+        let (res, _) = wait_req(&mut app, &ctx, AssistantWait { documents: docs.clone(), timeout_ms: Some(0), ..empty_wait() });
+        let without = res.unwrap().unwrap();
+        for row in without["tabs"].as_array().unwrap() {
+            assert!(row.get("model").is_none(), "no `model` key without include_model_summary: {row}");
+        }
+
+        let (res, _) = wait_req(&mut app, &ctx, AssistantWait { documents: docs, include_model_summary: true, timeout_ms: Some(0), ..empty_wait() });
+        let with = res.unwrap().unwrap();
+        for row in with["tabs"].as_array().unwrap() {
+            assert!(row["model"].is_object(), "CAD model summary object when requested: {row}");
+            assert!(row["model"].get("document_revision").is_some(), "{row}");
+        }
+    }
+
+    #[test]
+    fn requested_model_refusal_clears_override_and_skips_global_caches() {
+        let (mut app, _probe, _ctx) = fixture();
+        app.preferences.agent_models.insert("api-1".into(), "global-model".into());
+        app.agent_chat.running_id = "api-1".into();
+        app.agent_chat.running_endpoint = "http://127.0.0.1:11434/v1".into();
+        app.agent_chat.models = vec![acp::ModelInfo { id: "global-model".into(), name: "Global".into(), description: String::new() }];
+        app.agent_chat.requested_model = Some("typo-model".into());
+
+        // Sending an unlisted requested_model override must NOT pollute `models_cache` or `agent_model_cache`.
+        super::super::send_model_on(&mut app.agent_chat, &mut app.preferences, "typo-model");
+        assert!(app.agent_chat.models_cache.is_empty(), "endpoint models_cache must stay clean");
+        assert!(app.preferences.agent_model_cache.is_empty(), "global agent_model_cache must stay clean");
+        assert_eq!(app.preferences.agent_models.get("api-1").map(String::as_str), Some("global-model"));
+
+        // `Event::ModelRejected` clears `requested_model` when it matches the rejected model id.
+        app.agent_chat.model = "typo-model".into();
+        app.agent_chat.on_event(Event::ModelRejected("unknown model".into()));
+        assert_eq!(app.agent_chat.requested_model, None);
+
+        // `Event::ConfigOptionFinished { result: Err(..) }` also clears matching `requested_model`.
+        app.agent_chat.requested_model = Some("bad-acp".into());
+        app.agent_chat.typed_model = Some("bad-acp".into());
+        app.agent_chat.on_event(Event::ConfigOptionFinished { id: "model".into(), result: Err("rejected".into()) });
+        assert_eq!(app.agent_chat.requested_model, None);
     }
 }

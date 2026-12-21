@@ -621,8 +621,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              progress), `queued` (messages waiting), `waiting_approvals_count` (questions waiting for the person), `revision` and \
              `shared_session`. Tabs whose design lies outside this server's folders are not listed. Use it to pick the `document` for \
              `assistant_read`, `assistant_wait`, `assistant_send`, `assistant_stop`, `assistant_reset`, `assistant_open` and \
-             `assistant_close`; `dedicated_chat` says which tabs have a dedicated assistant. External MCP clients only; not \
-             available in the in-app Assistant. Needs the desktop app: headless returns an error.",
+             `assistant_close`; `dedicated_chat` says which tabs have a dedicated assistant. Available to external MCP clients and the \
+             shared Main assistant only; not available in dedicated or per-tab in-app Assistants. Needs the desktop app: headless returns an error.",
             object(json!({}), &[]),
             Effect::ReadOnly,
         ),
@@ -639,7 +639,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              intermediate tool-call noise). Set `include_model_summary: true` to include a compact `model` snapshot (`document_revision`, \
              `bodies_count`, `features_count`, `failed_features`). Without `since` it returns the newest `limit` items. Read it after \
              `assistant_send` (or use `assistant_wait` to block until done) to see what the Assistant did and whether the design builds. \
-             External MCP clients only; not available in the in-app Assistant. Needs the desktop app: headless returns an error.",
+             Available to external MCP clients and the shared Main assistant only; not available in dedicated or per-tab in-app Assistants. \
+             Needs the desktop app: headless returns an error.",
             object(
                 json!({
                     "document": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "The tab: its `document` id, `tab_id`, path or title from `assistant_list` (default: the active tab)"},
@@ -663,8 +664,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              asks about waits for them in the window, and this client cannot answer. The person's message box and attachments are left \
              alone. Refused for Main on a tab that does not hold it when Preferences > Keep one chat across design tabs is on (a tab's \
              open dedicated assistant runs on background tabs too), while the person has messages waiting in that Assistant, and while it needs a sign-in. A lost reply is never sent again by this server: \
-             read the conversation before sending twice. External MCP clients only; not available in the in-app Assistant. Needs the desktop \
-             app: headless returns an error.",
+             read the conversation before sending twice. Available to external MCP clients and the shared Main assistant only; not available \
+             in dedicated or per-tab in-app Assistants. Needs the desktop app: headless returns an error.",
             object(
                 json!({
                     "prompt": {"type": "string", "minLength": 1, "description": "The task, in plain words"},
@@ -681,7 +682,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             "Stop the turn the built-in Assistant of a design tab is working on, as its Stop button does: questions waiting for the \
              person are declined, and messages queued meanwhile stay queued. A prompt still waiting for the agent to start is taken \
              back. Nothing happens when it is idle. A lost reply is never sent again by this server so a stale stop cannot cancel a later \
-             turn. External MCP clients only; not available in the in-app Assistant. Needs the desktop app: headless returns an error.",
+             turn. Available to external MCP clients and the shared Main assistant only; not available in dedicated or per-tab in-app \
+             Assistants. Needs the desktop app: headless returns an error.",
             object(
                 json!({
                     "document": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "The tab: its `document` id, `tab_id`, path or title from `assistant_list` (default: the active tab)"},
@@ -699,8 +701,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              draft and the design's geometry and undo history untouched. When `agent` is given (an agent id or display name from the \
              configured agents), switches that conversation's selected agent profile to it (refusing unknown names with the available list). \
              When `model` is given, sets that conversation's requested model without overwriting the global saved model for that agent. \
-             Returns `{document, reset: true, agent, ...}`. A lost reply is never sent again by this server. External MCP clients only; \
-             not available in the in-app Assistant. Needs the desktop app: headless returns an error.",
+             Returns `{document, reset: true, agent, ...}`. A lost reply is never sent again by this server. Available to external MCP \
+             clients and the shared Main assistant only; not available in dedicated or per-tab in-app Assistants. Needs the desktop app: headless returns an error.",
             object(
                 json!({
                     "document": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "The tab: its `document` id, `tab_id`, path or title from `assistant_list` (default: the active tab)"},
@@ -724,7 +726,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              without overwriting the global saved model. Refused when Preferences \
              > Keep one chat across design tabs is off (each tab then has its own Assistant), when that design or one it links is \
              already under another dedicated assistant, and while Main works on that tab. Open the design first if it has no tab. \
-             External MCP clients only; not available in the in-app Assistant. Needs the desktop app: headless returns an error.",
+             Available to external MCP clients and the shared Main assistant only; not available in dedicated or per-tab in-app Assistants. \
+             Needs the desktop app: headless returns an error.",
             object(
                 json!({
                     "document": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "The tab: its `document` id, `tab_id`, path or title from `assistant_list` (default: the active tab)"},
@@ -759,8 +762,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             "Close a design tab's dedicated assistant: stops the turn it is on and ends its conversation, so Main may work on that design and \
              the designs it links again. The tab stays open and the design as it is. Read what you need with `assistant_read` first. Refused \
              while messages, a draft or files wait in it. Does nothing on a tab without one (`closed: false`). A lost reply is never sent \
-             again by this server. External MCP clients only; not available in the in-app Assistant. Needs the desktop app: headless \
-             returns an error.",
+             again by this server. Available to external MCP clients and the shared Main assistant only; not available in dedicated or \
+             per-tab in-app Assistants. Needs the desktop app: headless returns an error.",
             object(
                 json!({
                     "document": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "The tab: its `document` id, `tab_id`, path or title from `assistant_list` (default: the active tab)"},
@@ -778,8 +781,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              same snapshot as `assistant_read` plus `timed_out`, `closed`, `awaiting_approval`, and a compact `model` summary when the \
              turn settles (or whenever `include_model_summary: true`); `summary_only: true` trims intermediate tool-call noise from \
              `items`. Multi-tab (`documents`, 1 to 64 tabs, mutually exclusive with `document` and `since`) returns `{timed_out, \
-             shared_session, tabs}` as soon as any watched tab settles, asks for approval or closes. External MCP clients only; not \
-             available in the in-app Assistant. Needs the desktop app: headless returns an error.",
+             shared_session, tabs}` as soon as any watched tab settles, asks for approval or closes. Available to external MCP clients and \
+             the shared Main assistant only; not available in dedicated or per-tab in-app Assistants. Needs the desktop app: headless returns an error.",
             object(
                 json!({
                     "document": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Single tab to watch: its `document` id, `tab_id`, path or title from `assistant_list` (default: the active tab; mutually exclusive with `documents`)"},

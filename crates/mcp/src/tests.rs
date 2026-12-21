@@ -6857,11 +6857,7 @@ fn assistant_tools_have_narrow_schemas_and_no_approval_tool() {
         );
         assert_eq!(t["inputSchema"]["additionalProperties"], false, "{name}");
         let desc = t["description"].as_str().unwrap();
-        if name == "assistant_switch" {
-            assert!(desc.contains("not available in dedicated or per-tab in-app Assistants"), "{name}: {desc}");
-        } else {
-            assert!(desc.contains("not available in the in-app Assistant"), "{name}: {desc}");
-        }
+        assert!(desc.contains("not available in dedicated or per-tab in-app Assistants"), "{name}: {desc}");
     }
     assert_eq!(find("assistant_send")["inputSchema"]["required"], json!(["prompt"]));
     assert_eq!(find("assistant_switch")["inputSchema"]["required"], json!(["conversation"]));

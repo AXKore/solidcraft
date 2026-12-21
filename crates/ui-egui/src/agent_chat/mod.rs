@@ -1500,6 +1500,9 @@ impl AgentChat {
             }
             Event::ModelRejected(message) => {
                 let refused = self.model.clone();
+                if self.requested_model.as_deref() == Some(refused.as_str()) {
+                    self.requested_model = None;
+                }
                 self.model_refused(&refused, &message);
                 if let Some(revert) = self.model_revert.take() {
                     if revert.unlisted {
@@ -1521,7 +1524,12 @@ impl AgentChat {
                         self.apply_config_snapshot(options);
                     }
                     // An agent's own words may not say what it refused ("Internal error").
-                    (Err(message), Some(model)) => self.model_refused(&model, &message),
+                    (Err(message), Some(model)) => {
+                        if self.requested_model.as_deref() == Some(model.as_str()) {
+                            self.requested_model = None;
+                        }
+                        self.model_refused(&model, &message);
+                    }
                     (Err(message), None) => self.notice(message, true),
                 }
             }
@@ -3337,6 +3345,18 @@ pub(crate) fn switch_chat_view(app: &mut SolveApp, show_dedicated: bool) {
         return;
     }
     if show_dedicated {
+        if app.docs.active_dedicated_yielded_to_main {
+            let active_tab = app.docs.current_tab();
+            let main = &app.agent_chat;
+            if main.has_active_turn() && main.target_tab().unwrap_or(active_tab) == active_tab {
+                app.set_status(
+                    "The Main Assistant is working on this tab; wait for it to finish or stop it before switching back to the dedicated assistant",
+                    true,
+                );
+                return;
+            }
+            app.docs.active_dedicated_yielded_to_main = false;
+        }
         let Some(mut dedicated) = app.docs.active_tab_dedicated_chat.take() else { return };
         std::mem::swap(&mut app.agent_chat, &mut dedicated);
         app.agent_chat.swap_panel_shell(&mut dedicated);
@@ -4895,6 +4915,10 @@ fn names_document(req: &ControlRequest) -> bool {
 }
 
 fn approve_with(app: &mut SolveApp, id: u64, allow: bool, why: &str) {
+    if allow && app.agent_chat.dedicated && app.docs.active_dedicated_yielded_to_main {
+        app.set_status("This dedicated assistant has yielded its tab to Main; switch it back before approving pending requests", true);
+        return;
+    }
     if let Some(tab) = app.agent_chat.target_tab().filter(|tab| *tab != app.docs.current_tab()) {
         // The same queues `pump_tools_for` gives a request that needs no approval.
         let req = app.agent_chat.held.iter().find(|h| h.id == id).map(|h| &h.req);
@@ -5593,6 +5617,7 @@ struct LockContext {
     dedicated_owner_tab: Option<u64>,
     own_edit_in_place_assembly: Option<String>,
     shared_session: bool,
+    yielded_owner_tabs: Vec<u64>,
     open_tabs: Vec<OpenTabRef>,
     subtrees: std::cell::OnceCell<Vec<DedicatedSubtree>>,
 }
@@ -5614,6 +5639,10 @@ impl LockContext {
         include_yielded: bool,
     ) -> Self {
         let active_tab = app.docs.current_tab();
+        let mut yielded_owner_tabs = Vec::new();
+        if app.docs.active_dedicated_chat && app.docs.active_dedicated_yielded_to_main {
+            yielded_owner_tabs.push(active_tab);
+        }
         let mut open_tabs = Vec::with_capacity(app.docs.count());
         open_tabs.push(OpenTabRef {
             tab: active_tab,
@@ -5624,6 +5653,9 @@ impl LockContext {
             links: session_design_links(&app.session),
         });
         for slot in app.docs.background_slots() {
+            if slot.dedicated_chat && slot.dedicated_yielded_to_main {
+                yielded_owner_tabs.push(slot.tab);
+            }
             open_tabs.push(OpenTabRef {
                 tab: slot.tab,
                 document_id: slot.session.document_id.clone(),
@@ -5645,6 +5677,7 @@ impl LockContext {
             dedicated_owner_tab,
             own_edit_in_place_assembly,
             shared_session: app.preferences.agent_shared_session,
+            yielded_owner_tabs,
             open_tabs,
             subtrees: std::cell::OnceCell::new(),
         }
@@ -5762,6 +5795,21 @@ fn command_pairs<'a>(method: &str, params: &'a Value) -> Vec<(&'a str, &'a Value
     }
 }
 
+fn dedicated_yielded_refusal() -> String {
+    format!(
+        "{} this dedicated assistant has yielded its tab to Main; switch it back to `dedicated` before running tools",
+        solidcraft_control::NOT_RUN
+    )
+}
+
+fn dedicated_owner_yielded(app: &SolveApp, owner_tab: u64) -> bool {
+    if owner_tab == app.docs.current_tab() {
+        app.docs.active_dedicated_chat && app.docs.active_dedicated_yielded_to_main
+    } else {
+        app.docs.slot_for_tab(owner_tab).is_some_and(|s| s.dedicated_chat && s.dedicated_yielded_to_main)
+    }
+}
+
 fn check_dedicated_confinement(
     ctx: &LockContext,
     working_session: &solidcraft_engine::Session,
@@ -5769,6 +5817,9 @@ fn check_dedicated_confinement(
     req: &ControlRequest,
 ) -> Option<String> {
     let owner_tab = ctx.dedicated_owner_tab.unwrap_or(ctx.own_tab);
+    if ctx.yielded_owner_tabs.contains(&owner_tab) {
+        return Some(dedicated_yielded_refusal());
+    }
     let sub = ctx.subtree_for_owner(owner_tab);
     let base_path = working_session.path.as_deref().or_else(|| sub.and_then(|s| s.owner_path.as_deref()));
     let tab_in_subtree = |tab_id: u64| -> bool { if let Some(sub) = sub { sub.contains_tab(tab_id) } else { tab_id == ctx.own_tab } };
@@ -6098,6 +6149,9 @@ pub(crate) fn refuse_dedicated_locked_request(app: &mut SolveApp, req: &ControlR
         return check_main_write_lock(&ctx, main, session, req);
     }
     if let Some(owner_tab) = dedicated_owner_tab_for_turn(app, Some(req_turn)) {
+        if dedicated_owner_yielded(app, owner_tab) {
+            return Some(dedicated_yielded_refusal());
+        }
         let working_tab = dedicated_working_tab(app, owner_tab).unwrap_or(owner_tab);
         let opened_tabs = dedicated_chat_for_owner(app, owner_tab).map(|c| c.opened_tabs.clone()).unwrap_or_default();
         let working_session =
@@ -6478,6 +6532,7 @@ fn poll_background_events(
             _ => None,
         };
         let refused = if matches!(e, Event::ModelRejected(_)) { chat.model_revert.as_ref().map(|r| r.saved.clone()) } else { None };
+        let had_requested_model = chat.requested_model.is_some();
         match chat.on_event(e) {
             Some(Outcome::TurnEnd) => {
                 end_turn_on(chat, session);
@@ -6508,7 +6563,7 @@ fn poll_background_events(
             }
             None => {}
         }
-        if config_arrived || confirmed_model.is_some() || (models_arrived && chat.config_options.is_none()) {
+        if config_arrived || (confirmed_model.is_some() && !had_requested_model) || (models_arrived && chat.config_options.is_none()) {
             cache_models_for(preferences, &chat.running_id, &chat.models);
         }
         if (config_arrived || configured)
@@ -6520,14 +6575,14 @@ fn poll_background_events(
             cache_legacy_modes_for(preferences, &chat.running_id, &chat.modes, &chat.mode);
         }
         if let Some(model) = confirmed_model
-            && chat.requested_model.is_none()
+            && !had_requested_model
         {
             preferences.agent_models.insert(chat.running_id.clone(), model.clone());
             if let Some(a) = preferences.agents.iter_mut().find(|a| a.id == chat.running_id && a.kind.is_api()) {
                 a.model = model;
             }
         }
-        if chat.requested_model.is_none() {
+        if !had_requested_model {
             match refused {
                 Some(Some(saved)) => {
                     preferences.agent_models.insert(chat.running_id.clone(), saved);
@@ -6966,6 +7021,7 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
             _ => None,
         };
         let refused = if matches!(e, Event::ModelRejected(_)) { app.agent_chat.model_revert.as_ref().map(|r| r.saved.clone()) } else { None };
+        let had_requested_model = app.agent_chat.requested_model.is_some();
         match app.agent_chat.on_event(e) {
             Some(Outcome::TurnEnd) => {
                 let ended_on_other_tab = !is_turn_on_active_tab(app);
@@ -6993,7 +7049,7 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
             }
             None => {}
         }
-        if config_arrived || confirmed_model.is_some() || (models_arrived && app.agent_chat.config_options.is_none()) {
+        if config_arrived || (confirmed_model.is_some() && !had_requested_model) || (models_arrived && app.agent_chat.config_options.is_none()) {
             cache_models_for(&mut app.preferences, &app.agent_chat.running_id, &app.agent_chat.models);
         }
         if (config_arrived || configured)
@@ -7005,14 +7061,14 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
             cache_legacy_modes_for(&mut app.preferences, &app.agent_chat.running_id, &app.agent_chat.modes, &app.agent_chat.mode);
         }
         if let Some(model) = confirmed_model
-            && app.agent_chat.requested_model.is_none()
+            && !had_requested_model
         {
             app.preferences.agent_models.insert(app.agent_chat.running_id.clone(), model.clone());
             if let Some(a) = app.preferences.agents.iter_mut().find(|a| a.id == app.agent_chat.running_id && a.kind.is_api()) {
                 a.model = model;
             }
         }
-        if app.agent_chat.requested_model.is_none() {
+        if !had_requested_model {
             match refused {
                 Some(Some(saved)) => {
                     app.preferences.agent_models.insert(app.agent_chat.running_id.clone(), saved);
@@ -7161,7 +7217,7 @@ fn send_model_on(chat: &mut AgentChat, preferences: &mut crate::prefs::Prefs, mo
     }
     if chat.running_endpoint.is_empty() {
         chat.model_revert = Some(ModelRevert { model: chat.model.clone(), unlisted, saved: preferences.agent_models.get(&agent).cloned() });
-    } else if unlisted {
+    } else if unlisted && chat.requested_model.is_none() {
         let cached = chat.models_cache.entry(chat.running_endpoint.clone()).or_default();
         cached.insert(0, entry());
         cached.truncate(MODEL_LIST_CAP);
@@ -7176,8 +7232,8 @@ fn send_model_on(chat: &mut AgentChat, preferences: &mut crate::prefs::Prefs, mo
             a.model = model.to_string();
         }
         preferences.agent_models.insert(agent.clone(), model.to_string());
+        cache_models_for(preferences, &agent, &chat.models);
     }
-    cache_models_for(preferences, &agent, &chat.models);
 }
 
 /// Synthetic config option ID representing legacy ACP `session/set_mode` options.
