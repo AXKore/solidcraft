@@ -14317,3 +14317,354 @@ fn two_owners_isolate_relative_links_and_network_path_alias_in_shared_cache() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn main_write_lock_allows_file_new_in_new_tab_when_active_tab_locked() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-mwl-file-new-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let part_a_path = dir.join("part_a.solidcraft");
+    let other_path = dir.join("other.solidcraft");
+
+    let (mut app, _main_script, _ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    app.session.doc_mut().name = "PartA".into();
+    app.run("file.save_as", json!({"path": part_a_path})).unwrap();
+    let tab_a = app.docs.current_tab();
+    open_dedicated_chat(&mut app, None);
+    let ded_script = Script::default();
+    app.agent_chat.backend = Some(Box::new(ded_script));
+    app.agent_chat.state = Some(State::Ready);
+
+    let lock_ctx = LockContext::from_app(&app, tab_a, &app.session, None);
+    let SolveApp { docs, agent_chat, session, .. } = &mut app;
+    let main = docs.shared_agent_chat.as_deref().unwrap_or(agent_chat);
+
+    let (new_tab_req, _) = ControlRequest::new("engine.execute", json!({"command": "file.new", "params": {"new_tab": true}}));
+    assert!(check_main_write_lock(&lock_ctx, main, session, &new_tab_req).is_none());
+
+    let (new_replace_req, _) = ControlRequest::new("engine.execute", json!({"command": "file.new", "params": {}}));
+    let err = check_main_write_lock(&lock_ctx, main, session, &new_replace_req).expect("file.new without new_tab must be refused");
+    assert!(err.contains("write-locked"), "{err}");
+
+    let (open_new_tab_req, _) =
+        ControlRequest::new("engine.execute", json!({"command": "doc.open", "params": {"path": other_path, "new_tab": true}}));
+    assert!(check_main_write_lock(&lock_ctx, main, session, &open_new_tab_req).is_none());
+
+    let (open_replace_req, _) = ControlRequest::new("engine.execute", json!({"command": "doc.open", "params": {"path": other_path}}));
+    let err = check_main_write_lock(&lock_ctx, main, session, &open_replace_req).expect("doc.open without new_tab must be refused");
+    assert!(err.contains("write-locked"), "{err}");
+
+    let (mixed_batch, _) =
+        ControlRequest::new("engine.batch", json!({"commands": [{"command": "file.new", "params": {"new_tab": true}}, boxed(10.0)]}));
+    let err = check_main_write_lock(&lock_ctx, main, session, &mixed_batch).expect("mixed batch must be refused");
+    assert!(err.contains("write-locked"), "{err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn main_write_lock_allows_file_copy_from_locked_or_unrelated_to_unlocked_dest_and_refuses_locked_dest() {
+    struct RemoveFile(std::path::PathBuf);
+    impl Drop for RemoveFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("solidcraft-mwl-file-copy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let rel_a = format!("__locked_rel_copy_{}.solidcraft", std::process::id());
+    let part_a_path = std::env::current_dir().unwrap().join(&rel_a);
+    let _cleanup_a = RemoveFile(part_a_path.clone());
+    let other_path = dir.join("other.solidcraft");
+    let copy_out = dir.join("copy_out.solidcraft");
+
+    let (mut app, _main_script, _ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    app.session.doc_mut().name = "PartA".into();
+    app.run("file.save_as", json!({"path": part_a_path})).unwrap();
+    let part_a_id = app.session.document_id.clone();
+    let tab_a = app.docs.current_tab();
+    open_dedicated_chat(&mut app, None);
+    let ded_script = Script::default();
+    app.agent_chat.backend = Some(Box::new(ded_script));
+    app.agent_chat.state = Some(State::Ready);
+
+    let lock_ctx = LockContext::from_app(&app, tab_a, &app.session, None);
+    let SolveApp { docs, agent_chat, session, .. } = &mut app;
+    let main = docs.shared_agent_chat.as_deref().unwrap_or(agent_chat);
+
+    let (copy_from_locked, _) = ControlRequest::new(
+        "engine.execute",
+        json!({"command": "file.copy", "document": part_a_id, "params": {"path": part_a_path, "destination": copy_out}}),
+    );
+    assert!(check_main_write_lock(&lock_ctx, main, session, &copy_from_locked).is_none());
+
+    let (copy_to_locked, _) =
+        ControlRequest::new("engine.execute", json!({"command": "file.copy", "params": {"path": other_path, "destination": part_a_path}}));
+    let err = check_main_write_lock(&lock_ctx, main, session, &copy_to_locked).expect("copy to locked dest must be refused");
+    assert!(err.contains(&rel_a) && err.contains("PartA"), "{err}");
+
+    let (copy_to_rel_locked, _) =
+        ControlRequest::new("engine.execute", json!({"command": "file.copy", "params": {"path": other_path, "destination": &rel_a}}));
+    let err = check_main_write_lock(&lock_ctx, main, session, &copy_to_rel_locked).expect("relative copy to locked dest must be refused");
+    assert!(err.contains(&rel_a) && err.contains("PartA"), "{err}");
+
+    let (move_locked_src, _) =
+        ControlRequest::new("engine.execute", json!({"command": "file.move", "params": {"path": part_a_path, "destination": copy_out}}));
+    let err = check_main_write_lock(&lock_ctx, main, session, &move_locked_src).expect("move from locked source must be refused");
+    assert!(err.contains(&rel_a) && err.contains("PartA"), "{err}");
+
+    let (move_rel_locked_src, _) =
+        ControlRequest::new("engine.execute", json!({"command": "file.move", "params": {"path": &rel_a, "destination": copy_out}}));
+    let err = check_main_write_lock(&lock_ctx, main, session, &move_rel_locked_src).expect("relative move from locked source must be refused");
+    assert!(err.contains(&rel_a) && err.contains("PartA"), "{err}");
+
+    let (move_locked_dst, _) =
+        ControlRequest::new("engine.execute", json!({"command": "file.move", "params": {"path": other_path, "destination": part_a_path}}));
+    let err = check_main_write_lock(&lock_ctx, main, session, &move_locked_dst).expect("move to locked dest must be refused");
+    assert!(err.contains(&rel_a) && err.contains("PartA"), "{err}");
+
+    let (move_unlocked, _) =
+        ControlRequest::new("engine.execute", json!({"command": "file.move", "params": {"path": other_path, "destination": copy_out}}));
+    assert!(check_main_write_lock(&lock_ctx, main, session, &move_unlocked).is_none());
+
+    let (mixed_batch, _) = ControlRequest::new(
+        "engine.batch",
+        json!({"commands": [{"command": "file.copy", "params": {"path": part_a_path, "destination": copy_out}}, boxed(15.0)]}),
+    );
+    let err = check_main_write_lock(&lock_ctx, main, session, &mixed_batch).expect("mixed batch with file.copy must be refused");
+    assert!(err.contains("write-locked"), "{err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn main_write_lock_allows_file_save_as_on_explicit_unlocked_document_and_refuses_locked_document_or_locked_path() {
+    struct RemoveFile(std::path::PathBuf);
+    impl Drop for RemoveFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("solidcraft-mwl-save-as-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let rel_a = format!("__locked_rel_save_as_{}.solidcraft", std::process::id());
+    let part_a_path = std::env::current_dir().unwrap().join(&rel_a);
+    let _cleanup_a = RemoveFile(part_a_path.clone());
+    let part_b_path = dir.join("part_b.solidcraft");
+    let b_saved_path = dir.join("b_saved.solidcraft");
+
+    let (mut app, _main_script, _ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    app.session.doc_mut().name = "PartA".into();
+    app.run("file.save_as", json!({"path": part_a_path})).unwrap();
+    let part_a_id = app.session.document_id.clone();
+    let tab_a = app.docs.current_tab();
+    open_dedicated_chat(&mut app, None);
+    let ded_script = Script::default();
+    app.agent_chat.backend = Some(Box::new(ded_script));
+    app.agent_chat.state = Some(State::Ready);
+
+    let mut part_b = solidcraft_engine::Session::default();
+    part_b.doc_mut().name = "PartB".into();
+    part_b.execute("file.save_as", &json!({"path": part_b_path})).unwrap();
+    let part_b_id = part_b.document_id.clone();
+    crate::documents::open_tab_behind(&mut app, part_b).unwrap();
+
+    let lock_ctx = LockContext::from_app(&app, tab_a, &app.session, None);
+    let SolveApp { docs, agent_chat, session, .. } = &mut app;
+    let main = docs.shared_agent_chat.as_deref().unwrap_or(agent_chat);
+
+    let (save_b_ok, _) =
+        ControlRequest::new("engine.execute", json!({"command": "file.save_as", "document": part_b_id, "params": {"path": b_saved_path}}));
+    assert!(check_main_write_lock(&lock_ctx, main, session, &save_b_ok).is_none());
+
+    let (save_a_refused, _) =
+        ControlRequest::new("engine.execute", json!({"command": "file.save_as", "document": part_a_id, "params": {"path": b_saved_path}}));
+    let err = check_main_write_lock(&lock_ctx, main, session, &save_a_refused).expect("save_as on locked document must be refused");
+    assert!(err.contains("PartA"), "{err}");
+
+    let (save_b_to_a_path, _) =
+        ControlRequest::new("engine.execute", json!({"command": "file.save_as", "document": part_b_id, "params": {"path": part_a_path}}));
+    let err = check_main_write_lock(&lock_ctx, main, session, &save_b_to_a_path).expect("save_as onto locked path must be refused");
+    assert!(err.contains(&rel_a) && err.contains("PartA"), "{err}");
+
+    let (save_b_to_rel_a, _) =
+        ControlRequest::new("engine.execute", json!({"command": "file.save_as", "document": part_b_id, "params": {"path": &rel_a}}));
+    let err = check_main_write_lock(&lock_ctx, main, session, &save_b_to_rel_a).expect("relative save_as onto locked path must be refused");
+    assert!(err.contains(&rel_a) && err.contains("PartA"), "{err}");
+
+    let (save_default_locked, _) = ControlRequest::new("engine.execute", json!({"command": "file.save_as", "params": {"path": b_saved_path}}));
+    let err = check_main_write_lock(&lock_ctx, main, session, &save_default_locked).expect("save_as without document falls back to locked tab");
+    assert!(err.contains("PartA"), "{err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn main_write_lock_allows_document_close_on_explicit_unlocked_tab_and_refuses_locked_tab() {
+    let (mut app, _main_script, _ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    app.session.doc_mut().name = "PartA".into();
+    let part_a_id = app.session.document_id.clone();
+    let tab_a = app.docs.current_tab();
+    open_dedicated_chat(&mut app, None);
+    let ded_script = Script::default();
+    app.agent_chat.backend = Some(Box::new(ded_script));
+    app.agent_chat.state = Some(State::Ready);
+
+    let mut part_c = solidcraft_engine::Session::default();
+    part_c.doc_mut().name = "PartC".into();
+    let part_c_id = part_c.document_id.clone();
+    crate::documents::open_tab_behind(&mut app, part_c).unwrap();
+
+    let lock_ctx = LockContext::from_app(&app, tab_a, &app.session, None);
+    let SolveApp { docs, agent_chat, session, .. } = &mut app;
+    let main = docs.shared_agent_chat.as_deref().unwrap_or(agent_chat);
+
+    let (close_c_doc, _) = ControlRequest::new("document.close", json!({"document": part_c_id}));
+    assert!(check_main_write_lock(&lock_ctx, main, session, &close_c_doc).is_none());
+
+    let (close_c_id, _) = ControlRequest::new("document.close", json!({"document_id": part_c_id}));
+    assert!(check_main_write_lock(&lock_ctx, main, session, &close_c_id).is_none());
+
+    let (close_c_exec, _) = ControlRequest::new("engine.execute", json!({"command": "document.close", "params": {"document_id": part_c_id}}));
+    assert!(check_main_write_lock(&lock_ctx, main, session, &close_c_exec).is_none());
+
+    let (close_a_doc, _) = ControlRequest::new("document.close", json!({"document": part_a_id}));
+    assert!(check_main_write_lock(&lock_ctx, main, session, &close_a_doc).is_some_and(|e| e.contains("PartA")));
+
+    let (close_a_id, _) = ControlRequest::new("document.close", json!({"document_id": part_a_id}));
+    assert!(check_main_write_lock(&lock_ctx, main, session, &close_a_id).is_some_and(|e| e.contains("PartA")));
+
+    let (close_a_exec, _) = ControlRequest::new("engine.execute", json!({"command": "document.close", "params": {"document_id": part_a_id}}));
+    assert!(check_main_write_lock(&lock_ctx, main, session, &close_a_exec).is_some_and(|e| e.contains("PartA")));
+
+    let (close_default, _) = ControlRequest::new("document.close", json!({}));
+    assert!(check_main_write_lock(&lock_ctx, main, session, &close_default).is_some_and(|e| e.contains("PartA")));
+
+    let (close_mismatch, _) =
+        ControlRequest::new("engine.execute", json!({"command": "document.close", "document": part_c_id, "params": {"document_id": part_a_id}}));
+    assert!(check_main_write_lock(&lock_ctx, main, session, &close_mismatch).is_some_and(|e| e.contains("PartA")));
+}
+
+#[test]
+fn main_write_lock_refusal_names_actual_linked_descendant_target() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-mwl-descendant-name-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let child_path = dir.join("descendant_c.solidcraft");
+    let sub_asm_path = dir.join("sub_asm.solidcraft");
+
+    let mut child_sess = solidcraft_engine::Session::default();
+    child_sess.doc_mut().name = "DescendantC".into();
+    child_sess.execute("solid.box", &boxed(0.0)["params"]).unwrap();
+    child_sess.execute("file.save_as", &json!({"path": child_path})).unwrap();
+    let child_id = child_sess.document_id.clone();
+
+    let (mut app, _main_script, _ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    app.session.doc_mut().name = "OtherAsm".into();
+    app.run("component.insert_design", json!({"path": child_path})).unwrap();
+    let other_id = app.session.document_id.clone();
+    let other_tab = app.docs.current_tab();
+
+    let mut sub_asm = solidcraft_engine::Session::default();
+    sub_asm.doc_mut().name = "SubAsm".into();
+    sub_asm.execute("component.insert_design", &json!({"path": child_path})).unwrap();
+    sub_asm.execute("file.save_as", &json!({"path": sub_asm_path})).unwrap();
+    let sub_asm_id = sub_asm.document_id.clone();
+
+    crate::documents::open_tab(&mut app, sub_asm).unwrap();
+    open_dedicated_chat(&mut app, None);
+    let ded_script = Script::default();
+    app.agent_chat.backend = Some(Box::new(ded_script));
+    app.agent_chat.state = Some(State::Ready);
+
+    crate::documents::open_tab(&mut app, child_sess).unwrap();
+    let child_tab = app.docs.current_tab();
+
+    // Direct write to linked child tab C names both DescendantC and owner SubAsm.
+    let lock_ctx = LockContext::from_app(&app, child_tab, &app.session, None);
+    let (write_c, _) = ControlRequest::new(
+        "engine.execute",
+        json!({"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "document_id": child_id}}),
+    );
+    let err = check_main_write_lock(&lock_ctx, &app.agent_chat, &mut app.session, &write_c).expect("descendant write must be refused");
+    assert!(err.contains("DescendantC") && err.contains("SubAsm"), "{err}");
+
+    // Cross-tab update_links on OtherAsm uses OtherAsm's OpenTabRef.links and names both the file and SubAsm.
+    let (upd_other, _) = ControlRequest::new("engine.execute", json!({"command": "component.update_links", "document": other_id, "params": {}}));
+    let err = check_main_write_lock(&lock_ctx, &app.agent_chat, &mut app.session, &upd_other).expect("update_links on OtherAsm must be refused");
+    assert!(err.contains("descendant_c.solidcraft") && err.contains("SubAsm"), "{err}");
+
+    // Direct write to owner tab SubAsm preserves the exact original wording.
+    let lock_ctx_other = LockContext::from_app(&app, other_tab, &app.session, None);
+    let (write_owner, _) = ControlRequest::new("engine.execute", json!({"command": "solid.box", "document": sub_asm_id, "params": {}}));
+    let err = check_main_write_lock(&lock_ctx_other, &app.agent_chat, &mut app.session, &write_owner).expect("owner write must be refused");
+    assert_eq!(err, dedicated_write_lock_refusal(Some("SubAsm")));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn main_write_lock_strip_document_param_on_active_unlocked_tab_does_not_fall_back_to_locked_target_tab() {
+    let (mut app, _main_script, ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.session.doc_mut().name = "PartA".into();
+    let part_a_id = app.session.document_id.clone();
+    let part_a_tab = app.docs.current_tab();
+
+    // Start Main's turn while PartA is active so Main's `target_tab` stays pinned to PartA.
+    send(&mut app, &ctx, "work on A".into());
+    assert_eq!(main_chat(&app).target_tab(), Some(part_a_tab));
+
+    // Give PartA a dedicated assistant, then open unlocked PartB as the active tab.
+    open_dedicated_chat(&mut app, None);
+    let ded_script = Script::default();
+    app.agent_chat.backend = Some(Box::new(ded_script));
+    app.agent_chat.state = Some(State::Ready);
+
+    let mut part_b = solidcraft_engine::Session::default();
+    part_b.doc_mut().name = "PartB".into();
+    let part_b_id = part_b.document_id.clone();
+    crate::documents::open_tab(&mut app, part_b).unwrap();
+    let part_b_tab = app.docs.current_tab();
+
+    assert_ne!(part_a_tab, part_b_tab);
+    assert!(app.docs.slot(0).unwrap().dedicated_chat);
+    assert_eq!(main_chat(&app).target_tab(), Some(part_a_tab));
+    let main_turn = main_chat(&app).active_turn().expect("active Main turn");
+
+    // `dispatch_held_request` strips `document: part_b_id` before `refuse_dedicated_locked_request`;
+    // it must evaluate against active unlocked PartB rather than Main's locked target_tab PartA.
+    let (mut req_b, rx_b) = ControlRequest::new(
+        "engine.execute",
+        json!({"command": "solid.box", "document": part_b_id, "params": {"length": 10, "width": 10, "height": 10}}),
+    );
+    req_b.chat_turn = Some(main_turn.clone());
+    app.dispatch_held_request(&ctx, req_b, crate::control_job::JobTarget::App, 256);
+    let reply_b = rx_b.try_recv().expect("reply for PartB");
+    assert_eq!(reply_b["ok"], true, "{reply_b}");
+
+    // Routing to locked background PartA is refused by `route_background_tab_request`.
+    let (mut req_a, rx_a) = ControlRequest::new(
+        "engine.execute",
+        json!({"command": "solid.box", "document": part_a_id, "params": {"length": 10, "width": 10, "height": 10}}),
+    );
+    req_a.chat_turn = Some(main_turn.clone());
+    app.dispatch_held_request(&ctx, req_a, crate::control_job::JobTarget::App, 256);
+    let reply_a = rx_a.try_recv().expect("reply for PartA");
+    assert_eq!(reply_a["ok"], false, "{reply_a}");
+    assert!(reply_a["error"].as_str().is_some_and(|e| e.contains("write-locked")), "{reply_a}");
+
+    // Without `document:`, default tab is active PartB (allowed), while explicit `target_tab = PartA` is refused.
+    let (mut req_no_doc, _rx_no_doc) = ControlRequest::new("engine.execute", boxed(20.0));
+    req_no_doc.chat_turn = Some(main_turn);
+    assert!(refuse_dedicated_locked_request(&mut app, &req_no_doc).is_none());
+    assert!(refuse_dedicated_locked_request_for_tab(&mut app, part_a_tab, &req_no_doc).is_some_and(|e| e.contains("write-locked")));
+}

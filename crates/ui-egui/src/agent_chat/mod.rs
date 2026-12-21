@@ -5154,6 +5154,16 @@ pub(crate) fn dedicated_write_lock_refusal(tab_name: Option<&str>) -> String {
     }
 }
 
+pub(crate) fn dedicated_write_lock_target_refusal(target_label: Option<&str>, owner_name: &str) -> String {
+    match target_label {
+        Some(target) if !target.is_empty() && target != owner_name => format!(
+            "{} \"{target}\" is write-locked by the dedicated assistant on tab \"{owner_name}\"; close the dedicated assistant on that tab before modifying it from Main",
+            solidcraft_control::NOT_RUN
+        ),
+        _ => dedicated_write_lock_refusal(Some(owner_name)),
+    }
+}
+
 pub(crate) fn dedicated_shared_write_refusal(part_name: Option<&str>, owners: &[String]) -> String {
     let owners_list = owners.join(", ");
     match part_name {
@@ -5833,7 +5843,51 @@ fn collect_path_strings(v: &Value, out: &mut Vec<String>) {
     }
 }
 
+fn doc_key_value(v: &Value) -> Option<String> {
+    if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) { Some(s.to_string()) } else { v.as_u64().map(|n| n.to_string()) }
+}
+
+fn command_is_tab_independent(resolved: &str, cmd_params: &Value) -> bool {
+    if crate::control_job::is_read_only_command(resolved) {
+        return true;
+    }
+    match resolved {
+        "document.activate" | "view.next_tab" | "view.previous_tab" | "file.copy" | "file.move" | "file.trash" => true,
+        "file.new" | "doc.open" => cmd_params.get("new_tab").and_then(Value::as_bool) == Some(true),
+        _ => false,
+    }
+}
+
+fn request_mutates_target_tab(req: &ControlRequest, cmds: &[(&str, &Value)]) -> bool {
+    if crate::control_job::is_read_only_call(&req.method, &req.params) {
+        return false;
+    }
+    if matches!(req.method.as_str(), "engine.execute" | "command" | "engine.batch") {
+        if !cmds.is_empty()
+            && cmds.iter().all(|(raw_cmd, cmd_params)| {
+                let lower = raw_cmd.trim().to_ascii_lowercase();
+                let resolved = gate::resolve(raw_cmd).unwrap_or(lower.as_str());
+                command_is_tab_independent(resolved, cmd_params)
+            })
+        {
+            return false;
+        }
+        return true;
+    }
+    true
+}
+
 fn check_main_write_lock(ctx: &LockContext, chat: &AgentChat, session: &mut solidcraft_engine::Session, req: &ControlRequest) -> Option<String> {
+    check_main_write_lock_with_default(ctx, chat, session, req, chat.target_tab().unwrap_or(ctx.own_tab))
+}
+
+fn check_main_write_lock_with_default(
+    ctx: &LockContext,
+    chat: &AgentChat,
+    session: &mut solidcraft_engine::Session,
+    req: &ControlRequest,
+    default_tab: u64,
+) -> Option<String> {
     if !ctx.shared_session || chat.dedicated {
         return None;
     }
@@ -5841,22 +5895,47 @@ fn check_main_write_lock(ctx: &LockContext, chat: &AgentChat, session: &mut soli
     if subtrees.is_empty() {
         return None;
     }
-    let read_only = crate::control_job::is_read_only_call(&req.method, &req.params);
     let cmds = command_pairs(&req.method, &req.params);
-    let is_doc_activate =
-        matches!(req.method.as_str(), "engine.execute" | "command") && cmds.len() == 1 && gate::resolve(cmds[0].0) == Some("document.activate");
+    let mutates_target_tab = request_mutates_target_tab(req, &cmds);
 
-    let target_tab = chat.target_tab().unwrap_or(ctx.own_tab);
-    if !read_only
-        && !is_doc_activate
-        && let Some(locked) = ctx.owners_for_tab(target_tab).into_iter().next()
-    {
-        return Some(dedicated_write_lock_refusal(Some(&locked.owner_name)));
-    }
-    if !read_only && !is_doc_activate {
+    let is_single_global_cmd = matches!(req.method.as_str(), "engine.execute" | "command")
+        && cmds.len() == 1
+        && matches!(
+            gate::resolve(cmds[0].0),
+            Some("document.list" | "document.activate" | "doc.open" | "file.new" | "view.next_tab" | "view.previous_tab")
+        );
+    let is_single_doc_close = req.method == "document.close"
+        || (matches!(req.method.as_str(), "engine.execute" | "command") && cmds.len() == 1 && gate::resolve(cmds[0].0) == Some("document.close"));
+    let explicit_key = if !is_single_global_cmd { req.params.get("document").and_then(doc_key_value) } else { None }.or_else(|| {
+        if !is_single_doc_close {
+            return None;
+        }
+        if req.method == "document.close" {
+            req.params.get("document_id").and_then(doc_key_value)
+        } else {
+            cmds[0].1.get("document_id").and_then(doc_key_value)
+        }
+    });
+    let matched_explicit_tab = explicit_key.as_deref().and_then(|key| ctx.open_tabs.iter().find(|t| LockContext::matches_tab(t, key)));
+    let resolved_target_tab = matched_explicit_tab.map_or(default_tab, |t| t.tab);
+
+    if mutates_target_tab {
+        if let Some(key) = explicit_key.as_deref() {
+            if let Some(tab) = matched_explicit_tab {
+                if let Some(owner) = ctx.owners_for_tab(tab.tab).into_iter().next() {
+                    return Some(dedicated_write_lock_target_refusal(Some(&tab.name), &owner.owner_name));
+                }
+            } else if let Some(owner) = ctx.owners_for_key(key).into_iter().next() {
+                return Some(dedicated_write_lock_target_refusal(Some(key), &owner.owner_name));
+            }
+        } else if let Some(owner) = ctx.owners_for_tab(default_tab).into_iter().next() {
+            let target_name = ctx.open_tabs.iter().find(|t| t.tab == default_tab).map(|t| t.name.as_str());
+            return Some(dedicated_write_lock_target_refusal(target_name, &owner.owner_name));
+        }
         for key in request_doc_keys(req) {
             if let Some(locked) = ctx.owners_for_key(&key).into_iter().next() {
-                return Some(dedicated_write_lock_refusal(Some(&locked.owner_name)));
+                let target_label = ctx.open_tabs.iter().find(|t| LockContext::matches_tab(t, &key)).map_or(key.as_str(), |t| t.name.as_str());
+                return Some(dedicated_write_lock_target_refusal(Some(target_label), &locked.owner_name));
             }
         }
     }
@@ -5864,6 +5943,14 @@ fn check_main_write_lock(ctx: &LockContext, chat: &AgentChat, session: &mut soli
     if !has_locked_paths {
         return None;
     }
+    let base_path = if let Some(tab) = matched_explicit_tab {
+        tab.path.as_deref()
+    } else {
+        ctx.open_tabs.iter().find(|t| t.tab == default_tab).and_then(|t| t.path.as_deref()).or(session.path.as_deref())
+    };
+    let target_links_if_other = (resolved_target_tab != ctx.own_tab)
+        .then(|| ctx.open_tabs.iter().find(|t| t.tab == resolved_target_tab).map(|t| t.links.as_slice()))
+        .flatten();
     fn resolve_session_links<'a>(session: &mut solidcraft_engine::Session, cache: &'a mut Option<Vec<(u64, String)>>) -> &'a [(u64, String)] {
         if cache.is_none() {
             let list = if session.doc.links.is_empty() {
@@ -5889,11 +5976,15 @@ fn check_main_write_lock(ctx: &LockContext, chat: &AgentChat, session: &mut soli
         let resolved = gate::resolve(raw_cmd).unwrap_or(lower.as_str());
         if resolved == "component.edit_in_place" {
             let comp = cmd_params.get("component").and_then(Value::as_u64);
-            for (c, file) in resolve_session_links(session, &mut cached_links) {
+            let links = match target_links_if_other {
+                Some(links) => links,
+                None => resolve_session_links(session, &mut cached_links),
+            };
+            for (c, file) in links {
                 if comp.is_none_or(|wanted| wanted == *c)
                     && let Some(locked) = ctx.owners_for_path(file).into_iter().next()
                 {
-                    return Some(dedicated_write_lock_refusal(Some(&locked.owner_name)));
+                    return Some(dedicated_write_lock_target_refusal(Some(file), &locked.owner_name));
                 }
             }
         } else if resolved == "component.update_links" {
@@ -5903,40 +5994,105 @@ fn check_main_write_lock(ctx: &LockContext, chat: &AgentChat, session: &mut soli
             } else if let Some(arr) = cmd_params.get("components").and_then(Value::as_array) {
                 wanted = Some(arr.iter().filter_map(Value::as_u64).collect());
             }
-            for (c, file) in resolve_session_links(session, &mut cached_links) {
+            let links = match target_links_if_other {
+                Some(links) => links,
+                None => resolve_session_links(session, &mut cached_links),
+            };
+            for (c, file) in links {
                 if wanted.as_ref().is_none_or(|w| w.contains(c))
                     && let Some(locked) = ctx.owners_for_path(file).into_iter().next()
                 {
-                    return Some(dedicated_write_lock_refusal(Some(&locked.owner_name)));
+                    return Some(dedicated_write_lock_target_refusal(Some(file), &locked.owner_name));
+                }
+            }
+        } else if resolved == "file.copy" {
+            if let Some(obj) = cmd_params.as_object()
+                && let Some(v) = obj.get("destination")
+            {
+                let mut paths = Vec::new();
+                collect_path_strings(v, &mut paths);
+                for p in paths {
+                    let resolved_p = resolve_link_path(None, &p);
+                    if !resolved_p.is_empty()
+                        && let Some(locked) = ctx.owners_for_path(&resolved_p).into_iter().next()
+                    {
+                        return Some(dedicated_write_lock_target_refusal(Some(&resolved_p), &locked.owner_name));
+                    }
+                }
+            }
+        } else if resolved == "file.move" {
+            if let Some(obj) = cmd_params.as_object() {
+                let mut paths = Vec::new();
+                for k in ["path", "destination"] {
+                    if let Some(v) = obj.get(k) {
+                        collect_path_strings(v, &mut paths);
+                    }
+                }
+                for p in paths {
+                    let resolved_p = resolve_link_path(None, &p);
+                    if !resolved_p.is_empty()
+                        && let Some(locked) = ctx.owners_for_path(&resolved_p).into_iter().next()
+                    {
+                        return Some(dedicated_write_lock_target_refusal(Some(&resolved_p), &locked.owner_name));
+                    }
                 }
             }
         } else if resolved == "assembly.propagate" && !matches!(cmd_params.get("dry_run"), None | Some(Value::Null) | Some(Value::Bool(true))) {
-            if let Some(p) = cmd_params.get("path").and_then(Value::as_str)
-                && let Some(locked) = ctx.owners_for_path(p).into_iter().next()
-            {
-                return Some(dedicated_write_lock_refusal(Some(&locked.owner_name)));
+            if let Some(p) = cmd_params.get("path").and_then(Value::as_str) {
+                let resolved_p = resolve_link_path(None, p);
+                if !resolved_p.is_empty()
+                    && let Some(locked) = ctx.owners_for_path(&resolved_p).into_iter().next()
+                {
+                    return Some(dedicated_write_lock_target_refusal(Some(&resolved_p), &locked.owner_name));
+                }
             }
-            if let Some(root) = cmd_params.get("root").and_then(Value::as_str)
-                && let Some(locked) = subtrees.iter().find(|s| {
-                    s.owner_path.as_deref().is_some_and(|p| path_is_within_root(p, root))
-                        || s.descendant_paths.iter().any(|p| path_is_within_root(p, root))
-                })
-            {
-                return Some(dedicated_write_lock_refusal(Some(&locked.owner_name)));
+            if let Some(root) = cmd_params.get("root").and_then(Value::as_str) {
+                let resolved_root = resolve_link_path(None, root);
+                if !resolved_root.is_empty()
+                    && let Some(locked) = subtrees.iter().find(|s| {
+                        s.owner_path.as_deref().is_some_and(|p| path_is_within_root(p, &resolved_root))
+                            || s.descendant_paths.iter().any(|p| path_is_within_root(p, &resolved_root))
+                    })
+                {
+                    return Some(dedicated_write_lock_target_refusal(Some(&resolved_root), &locked.owner_name));
+                }
+            }
+        } else if matches!(resolved, "file.trash" | "file.save_as")
+            && let Some(obj) = cmd_params.as_object()
+        {
+            let mut paths = Vec::new();
+            for k in ["path", "paths", "file", "files", "target_path", "output_path", "destination"] {
+                if let Some(v) = obj.get(k) {
+                    collect_path_strings(v, &mut paths);
+                }
+            }
+            for p in paths {
+                let resolved_p = resolve_link_path(None, &p);
+                if !resolved_p.is_empty()
+                    && let Some(locked) = ctx.owners_for_path(&resolved_p).into_iter().next()
+                {
+                    return Some(dedicated_write_lock_target_refusal(Some(&resolved_p), &locked.owner_name));
+                }
             }
         } else if !crate::control_job::is_read_only_command(resolved)
             && !matches!(resolved, "component.insert_design" | "doc.open")
             && let Some(obj) = cmd_params.as_object()
         {
             let mut paths = Vec::new();
-            for k in ["path", "paths", "file", "files", "target_path", "output_path"] {
+            for k in ["path", "paths", "file", "files", "target_path", "output_path", "destination"] {
                 if let Some(v) = obj.get(k) {
                     collect_path_strings(v, &mut paths);
                 }
             }
             for p in paths {
-                if let Some(locked) = ctx.owners_for_path(&p).into_iter().next() {
-                    return Some(dedicated_write_lock_refusal(Some(&locked.owner_name)));
+                let cwd_p = resolve_link_path(None, &p);
+                let base_p = base_path.map(|_| resolve_link_path(base_path, &p)).filter(|bp| bp != &cwd_p);
+                for resolved_p in [Some(cwd_p), base_p].into_iter().flatten() {
+                    if !resolved_p.is_empty()
+                        && let Some(locked) = ctx.owners_for_path(&resolved_p).into_iter().next()
+                    {
+                        return Some(dedicated_write_lock_target_refusal(Some(&resolved_p), &locked.owner_name));
+                    }
                 }
             }
         }
@@ -5947,6 +6103,12 @@ fn check_main_write_lock(ctx: &LockContext, chat: &AgentChat, session: &mut soli
 /// Execution-time guard for foreground `chat_jobs`: refuses Main requests targeting a tab that
 /// now owns a dedicated assistant (or is write-locked by one).
 pub(crate) fn refuse_dedicated_locked_request(app: &mut SolveApp, req: &ControlRequest) -> Option<String> {
+    refuse_dedicated_locked_request_for_tab(app, app.docs.current_tab(), req)
+}
+
+/// [`refuse_dedicated_locked_request`], using `target_tab` as the default tab when `req` carries no
+/// explicit `document` / `document_id` selector (for example after `strip_document_param`).
+pub(crate) fn refuse_dedicated_locked_request_for_tab(app: &mut SolveApp, target_tab: u64, req: &ControlRequest) -> Option<String> {
     if !app.preferences.agent_shared_session {
         return None;
     }
@@ -5954,11 +6116,21 @@ pub(crate) fn refuse_dedicated_locked_request(app: &mut SolveApp, req: &ControlR
     let req_turn = req.chat_turn.as_ref()?;
     let main_matches = main_chat(app).turn.as_ref().is_some_and(|t| Arc::ptr_eq(&t.active, req_turn));
     if main_matches {
-        let ctx = LockContext::from_app(app, active_tab, &app.session, None);
+        let target_session_ref =
+            if target_tab == active_tab { &app.session } else { app.docs.slot_for_tab(target_tab).map(|s| &s.session).unwrap_or(&app.session) };
+        let ctx = LockContext::from_app(app, target_tab, target_session_ref, None);
         let SolveApp { docs, agent_chat, session, .. } = app;
-        let main =
-            if docs.active_dedicated_chat && docs.viewing_dedicated { docs.shared_agent_chat.as_deref().unwrap_or(agent_chat) } else { agent_chat };
-        return check_main_write_lock(&ctx, main, session, req);
+        let viewing_dedicated = docs.active_dedicated_chat && docs.viewing_dedicated;
+        let (mut slots, shared) = docs.background_and_shared_mut();
+        let main: &AgentChat = if viewing_dedicated { shared.map_or(&*agent_chat, |s| &*s) } else { &*agent_chat };
+        let target_session = if target_tab == active_tab {
+            session
+        } else if let Some(slot) = slots.find(|s| s.tab == target_tab) {
+            &mut slot.session
+        } else {
+            session
+        };
+        return check_main_write_lock_with_default(&ctx, main, target_session, req, target_tab);
     }
     if let Some(owner_tab) = dedicated_owner_tab_for_turn(app, Some(req_turn)) {
         let working_tab = dedicated_working_tab(app, owner_tab).unwrap_or(owner_tab);

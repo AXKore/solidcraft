@@ -6863,7 +6863,7 @@ impl SolveApp {
         if matches!(req.method.as_str(), "engine.execute" | "command")
             && let Some(cmd) = req.params.get("command").or_else(|| req.params.get("id")).and_then(Value::as_str)
             && let Some(id) = solidcraft_engine_app::find_command(cmd).map(|s| s.id)
-            && matches!(id, "document.list" | "document.activate" | "doc.open" | "file.new" | "view.next_tab" | "view.previous_tab")
+            && matches!(id, "document.list" | "document.activate" | "doc.open" | "file.new" | "file.copy" | "view.next_tab" | "view.previous_tab")
         {
             return false;
         }
@@ -6946,6 +6946,10 @@ impl SolveApp {
     }
 
     fn route_background_tab_request(&mut self, ctx: &egui::Context, tab_id: u64, mut req: ControlRequest, max_held: usize) {
+        if let Some(error) = agent_chat::refuse_dedicated_locked_request_for_tab(self, tab_id, &req) {
+            let _ = req.reply.send(json!({"ok": false, "error": error}));
+            return;
+        }
         documents::strip_document_param(&req.method, &mut req.params);
         if Self::is_mutating_existing_tab(&req)
             && let Some(reason) = documents::linked_hierarchy_reserved(self, tab_id, req.chat_turn.as_ref())
