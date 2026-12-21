@@ -14538,3 +14538,53 @@ fn dedicated_confinement_activate_never_sets_zero_target_tab() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dedicated_confinement_swap_in_shown_keeps_held_requests_on_subtree_tab() {
+    let (mut app, _main_script, ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    app.preferences.ai_permissions = agents::Mode::All;
+    let owner_tab = app.docs.active_tab();
+    let (dir, parts) = linked_parts(&mut app, "dedicated-confinement-held", 1, true);
+    let (part_tab, _, _) = parts[0].clone();
+
+    open_dedicated_chat(&mut app, None);
+    let ded_script = Script::default();
+    app.agent_chat.backend = Some(Box::new(ded_script));
+    app.agent_chat.state = Some(State::Ready);
+    app.agent_chat.following_document = true;
+    send(&mut app, &ctx, "work on linked part".into());
+    set_dedicated_working_tab(&mut app, owner_tab, part_tab);
+    let ded_turn = app.agent_chat.active_turn().expect("dedicated turn");
+
+    // Make two undo steps on B and queue a held tool request belonging to the dedicated turn.
+    let (b_undo_before, items_before) = {
+        let b_slot = app.docs.slot_for_tab_mut(part_tab).expect("linked part B slot");
+        b_slot.session.execute("solid.box", &boxed(0.0)["params"]).unwrap();
+        b_slot.session.execute("solid.box", &boxed(20.0)["params"]).unwrap();
+        let (mut held_req, _held_rx) = ControlRequest::new("engine.execute", boxed(40.0));
+        held_req.chat_turn = Some(ded_turn);
+        b_slot.jobs.chat_jobs.held.push_back(held_req);
+        (b_slot.session.undo.len(), app.agent_chat.items.len())
+    };
+    assert!(b_undo_before >= 2, "expected multiple undo steps on B: {b_undo_before}");
+
+    // Switch out of A to unrelated C: B's undo must not merge and B's held request must not move to C.
+    let mut part_c = solidcraft_engine::Session::default();
+    part_c.doc_mut().name = "UnrelatedC".into();
+    part_c.execute("file.save_as", &json!({"path": dir.join("unrelated_c.solidcraft")})).unwrap();
+    let c_id = part_c.document_id.clone();
+    crate::documents::open_tab_behind(&mut app, part_c).unwrap();
+    let c_idx = (0..app.docs.count()).find(|&i| i != app.docs.active && app.docs.slot(i).is_some_and(|s| s.session.document_id == c_id)).unwrap();
+    crate::documents::switch(&mut app, c_idx);
+
+    assert_eq!(app.session.document_id, c_id);
+    assert!(app.chat_jobs.held.is_empty(), "unrelated tab C must not receive held requests from B");
+    assert_eq!(app.docs.slot_for_tab(part_tab).unwrap().jobs.chat_jobs.held.len(), 1, "held request stays on B");
+    assert_eq!(app.docs.slot_for_tab(part_tab).unwrap().session.undo.len(), b_undo_before, "B's undo must not be prematurely merged");
+    assert_eq!(dedicated_working_tab(&app, owner_tab), Some(part_tab));
+    assert_eq!(dedicated_chat_for_owner(&app, owner_tab).unwrap().items.len(), items_before);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

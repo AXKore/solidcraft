@@ -903,7 +903,9 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
                     }
                 }
             } else if let Some(owner_tab) = dedicated_following_owner {
-                if let Some((target_tab, Some(turn))) = crate::agent_chat::merge_following_dedicated_turn(app, owner_tab, &mut slot.session, slot.tab)
+                if crate::agent_chat::slot_in_dedicated_subtree(app, owner_tab, slot.tab, &slot.session)
+                    && let Some((target_tab, Some(turn))) =
+                        crate::agent_chat::merge_following_dedicated_turn(app, owner_tab, &mut slot.session, slot.tab)
                 {
                     let take_held = |held: &mut std::collections::VecDeque<crate::control::ControlRequest>, out: &mut Vec<_>| {
                         let mut kept = std::collections::VecDeque::new();

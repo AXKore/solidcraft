@@ -3071,6 +3071,51 @@ pub(crate) fn tab_index_in_dedicated_subtree(app: &SolveApp, owner_tab: u64, ind
     target_path.is_some_and(|p| sub.contains_path(p))
 }
 
+/// Check whether a detached incoming `slot` (`target_tab`, `target_session`) belongs to
+/// `owner_tab`'s dedicated subtree while `owner_tab` is still stored in `app`.
+pub(crate) fn slot_in_dedicated_subtree(app: &SolveApp, owner_tab: u64, target_tab: u64, target_session: &solidcraft_engine::Session) -> bool {
+    if target_tab == owner_tab && owner_tab != 0 {
+        return true;
+    }
+    let active_tab = app.docs.current_tab();
+    let mut open_tabs = Vec::with_capacity(app.docs.count() + 1);
+    open_tabs.push(OpenTabRef {
+        tab: active_tab,
+        document_id: app.session.document_id.clone(),
+        path: app.session.path.clone(),
+        name: crate::documents::tab_name(app, &app.session),
+        has_dedicated: app.docs.active_dedicated_chat,
+        links: session_design_links(&app.session),
+    });
+    for bg in app.docs.background_slots() {
+        if bg.tab != target_tab {
+            open_tabs.push(OpenTabRef {
+                tab: bg.tab,
+                document_id: bg.session.document_id.clone(),
+                path: bg.session.path.clone(),
+                name: crate::documents::tab_name(app, &bg.session),
+                has_dedicated: bg.dedicated_chat,
+                links: session_design_links(&bg.session),
+            });
+        }
+    }
+    if target_tab != active_tab {
+        open_tabs.push(OpenTabRef {
+            tab: target_tab,
+            document_id: target_session.document_id.clone(),
+            path: target_session.path.clone(),
+            name: crate::documents::tab_name(app, target_session),
+            has_dedicated: false,
+            links: session_design_links(target_session),
+        });
+    }
+    let subtrees = build_dedicated_subtrees(&open_tabs);
+    let Some(sub) = subtrees.iter().find(|s| s.owner_tab == owner_tab) else {
+        return false;
+    };
+    (target_tab != 0 && sub.contains_tab(target_tab)) || target_session.path.as_deref().is_some_and(|p| sub.contains_path(p))
+}
+
 /// Check whether `target_tab` / `target_session` belongs to a detached dedicated owner (`out`
 /// during `swap_in_shown`, while `out` is temporarily neither `app.session` nor in `docs.slots`).
 pub(crate) fn session_in_detached_dedicated_subtree(
@@ -5448,6 +5493,15 @@ fn collect_linked_descendants_with_cache(
     (result, visited)
 }
 
+fn same_path_if_allowed(a: &str, b: &str, context: Option<&str>) -> bool {
+    if a == b {
+        return true;
+    }
+    solidcraft_engine::io::vfs::design_path_refusal(a, context).is_none()
+        && solidcraft_engine::io::vfs::design_path_refusal(b, context).is_none()
+        && crate::documents::same_path(a, b)
+}
+
 #[derive(Clone)]
 struct DedicatedSubtree {
     owner_tab: u64,
@@ -5466,7 +5520,8 @@ impl DedicatedSubtree {
         if self.owner_key.as_ref().is_some_and(|ok| *ok == key) || self.descendant_keys.contains(&key) {
             return true;
         }
-        self.owner_path.as_deref().is_some_and(|p| crate::documents::same_path(p, path)) || self.descendant_paths.iter().any(|p| p == path)
+        self.owner_path.as_deref().is_some_and(|p| same_path_if_allowed(p, path, self.owner_path.as_deref()))
+            || self.descendant_paths.iter().any(|p| same_path_if_allowed(p, path, self.owner_path.as_deref()))
     }
 
     fn contains_tab(&self, tab: u64) -> bool {
@@ -5493,8 +5548,8 @@ fn build_dedicated_subtrees(open_tabs: &[OpenTabRef]) -> Vec<DedicatedSubtree> {
                 let key = cache.key(p, owner.path.as_deref());
                 if owner_key.as_ref().is_some_and(|ok| *ok == key)
                     || descendant_keys.contains(&key)
-                    || owner.path.as_deref().is_some_and(|op| crate::documents::same_path(op, p))
-                    || descendant_paths.iter().any(|dp| dp == p || crate::documents::same_path(dp, p))
+                    || owner.path.as_deref().is_some_and(|op| same_path_if_allowed(op, p, owner.path.as_deref()))
+                    || descendant_paths.iter().any(|dp| same_path_if_allowed(dp, p, owner.path.as_deref()))
                 {
                     member_tabs.push(tab.tab);
                 }
