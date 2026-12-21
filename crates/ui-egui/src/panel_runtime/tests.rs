@@ -17764,6 +17764,68 @@ fn assistant_header_dedicated_assistant_opens_and_toggles_view() {
 }
 
 #[test]
+fn assistant_header_follow_opened_tabs_tracks_viewed_assistant_in_multi_assistant_mode() {
+    let mut h = production_content_harness(false, true);
+    let follow_id = ControlId::new("follow-opened-tabs").unwrap();
+    let ded_id = ControlId::new("dedicated-assistant").unwrap();
+    let assert_follow = |app: &crate::SolveApp, expected_on: bool| {
+        let pres = production::Product::Assistant.presentation(app);
+        let binding = pres.actions.iter().find(|a| a.id == follow_id).expect("follow-opened-tabs in Assistant header");
+        assert_eq!(binding.pressed, Some(expected_on));
+        let expected_key = if expected_on { "ui.agent_follow_opened_tabs_tip" } else { "ui.agent_follow_opened_tabs_off_tip" };
+        assert_eq!(binding.label, solidcraft_ui_text::tr_by_id(expected_key));
+    };
+    let click_header = |h: &mut crate::scenario::Harness, action: &ControlId| {
+        let control = h
+            .app
+            .universal_panel_frame()
+            .unwrap()
+            .controls
+            .iter()
+            .find(|c| c.target == HostControlTarget::Pointer(HostPointerTarget::HeaderAction { instance: id("assistant"), action: action.clone() }))
+            .expect("header button rendered in Assistant panel")
+            .clone();
+        let at = egui::pos2(control.bounds.origin.x + control.bounds.size.width / 2.0, control.bounds.origin.y + control.bounds.size.height / 2.0);
+        h.step(&serde_json::json!({"click": [at.x, at.y]})).unwrap();
+        h.frames(3);
+    };
+
+    h.app.preferences.agent_shared_session = true;
+    h.frames(3);
+    assert!(h.app.preferences.agent_follow_opened_tabs);
+    assert_follow(&h.app, true);
+
+    // Opening the first dedicated assistant switches view to it and auto-disables follow for all
+    // without overwriting the saved preference.
+    click_header(&mut h, &ded_id);
+    assert!(h.app.docs.active_dedicated_chat && h.app.docs.viewing_dedicated);
+    assert!(h.app.preferences.agent_follow_opened_tabs);
+    assert_eq!(h.app.docs.follow_opened_tabs_override, Some(crate::documents::FollowOpenedTabsOwner::None));
+    assert_follow(&h.app, false);
+
+    // Enabling follow while viewing Dedicated enables only Dedicated.
+    click_header(&mut h, &follow_id);
+    let owner_tab = h.app.docs.current_tab();
+    assert_eq!(h.app.docs.follow_opened_tabs_override, Some(crate::documents::FollowOpenedTabsOwner::Dedicated(owner_tab)));
+    assert_follow(&h.app, true);
+
+    // Switching header view to Main reflects Main as OFF.
+    click_header(&mut h, &ded_id);
+    assert!(h.app.docs.active_dedicated_chat && !h.app.docs.viewing_dedicated);
+    assert_follow(&h.app, false);
+
+    // Enabling follow while viewing Main exclusively enables Main.
+    click_header(&mut h, &follow_id);
+    assert_eq!(h.app.docs.follow_opened_tabs_override, Some(crate::documents::FollowOpenedTabsOwner::Main));
+    assert_follow(&h.app, true);
+
+    // Switching header view back to Dedicated reflects Dedicated as OFF.
+    click_header(&mut h, &ded_id);
+    assert!(h.app.docs.viewing_dedicated);
+    assert_follow(&h.app, false);
+}
+
+#[test]
 fn design_tab_switch_after_tick_keeps_docked_assistant_presented_on_same_frame() {
     let mut h = production_content_harness(false, true);
     crate::documents::new_tab(&mut h.app);
