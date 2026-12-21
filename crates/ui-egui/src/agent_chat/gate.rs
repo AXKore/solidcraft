@@ -66,6 +66,26 @@ const METHODS: &[&str] = &[
     "mcp.options",
 ];
 
+/// Orchestration methods available only to the shared Main in-app Assistant (when
+/// `agent_shared_session` is on). Dedicated assistants and per-tab conversations are always refused.
+/// Human-in-the-window approval methods do not exist here.
+pub const ORCHESTRATOR_METHODS: &[&str] = &[
+    "assistant.list",
+    "assistant.open",
+    "assistant.close",
+    "assistant.send",
+    "assistant.read",
+    "assistant.wait",
+    "assistant.stop",
+    "assistant.reset",
+    "assistant.switch",
+];
+
+/// Whether `method` is an assistant orchestration bridge method.
+pub fn is_orchestrator_method(method: &str) -> bool {
+    ORCHESTRATOR_METHODS.contains(&method)
+}
+
 /// Commands the window answers itself, with no engine entry (`control.rs`, `execute`).
 const WINDOW_COMMANDS: &[&str] = &["view.pick"];
 
@@ -499,12 +519,20 @@ pub fn request(method: &str, params: &Value, undo_left: usize) -> Verdict {
 
 /// [`request`] for an agent that reaches files as `reach` says.
 pub fn request_as(method: &str, params: &Value, undo_left: usize, reach: Reach) -> Verdict {
+    request_for_chat(method, params, undo_left, reach, false)
+}
+
+/// [`request_as`] for an in-app Assistant caller: when `allow_orchestrator` is true (Main
+/// assistant in shared-session mode only), [`ORCHESTRATOR_METHODS`] are allowed without counting
+/// as CAD design changes.
+pub fn request_for_chat(method: &str, params: &Value, undo_left: usize, reach: Reach, allow_orchestrator: bool) -> Verdict {
     // A method's params are read as named fields too (a list fills them in order): any other
     // shape would get past every check below that reads a field by name.
     if let Some(kind) = not_named_fields(params) {
         return refuse_shape(method, kind);
     }
-    if !METHODS.contains(&method) && !(method == "ui.help" && params.get("item").is_none_or(Value::is_null)) {
+    let orchestrator = allow_orchestrator && is_orchestrator_method(method);
+    if !METHODS.contains(&method) && !orchestrator && !(method == "ui.help" && params.get("item").is_none_or(Value::is_null)) {
         return Verdict::Refuse(format!("`{method}` is not available in the agent chat"));
     }
     match method {
@@ -1494,5 +1522,37 @@ mod tests {
         }
         let spelled = json!({"id": " DOCUMENT.CLOSE ", "params": {"discard": true}});
         assert_eq!(tool_key("engine.execute", &spelled), CLOSE_DISCARD_KEY);
+    }
+
+    #[test]
+    fn orchestrator_methods_allowed_only_for_main_in_shared_session_mode() {
+        solidcraft_engine_app::install();
+        for method in ORCHESTRATOR_METHODS {
+            assert!(is_orchestrator_method(method), "{method}");
+            // Default `request` / `request_as` (dedicated or per-tab) strictly refuse all `assistant.*`.
+            for reach in [Reach::AppOnly, Reach::OwnFiles] {
+                assert!(matches!(request_as(method, &json!({}), 0, reach), Verdict::Refuse(_)), "default refused {reach:?} {method}");
+                assert!(
+                    matches!(request_for_chat(method, &json!({}), 0, reach, false), Verdict::Refuse(_)),
+                    "allow_orchestrator=false refused {reach:?} {method}"
+                );
+                assert_eq!(
+                    request_for_chat(method, &json!({}), 0, reach, true),
+                    Verdict::Run { change: false },
+                    "allow_orchestrator=true runs without counting as CAD change: {reach:?} {method}"
+                );
+            }
+            // Non-object params are still refused even for Main orchestrator.
+            assert!(matches!(request_for_chat(method, &json!([]), 0, Reach::OwnFiles, true), Verdict::Refuse(_)), "list params refused {method}");
+        }
+        // Human-in-the-window approval methods stay refused for every caller.
+        for forbidden in ["assistant.approve", "assistant.permission"] {
+            assert!(!is_orchestrator_method(forbidden), "{forbidden}");
+            for allow in [false, true] {
+                for reach in [Reach::AppOnly, Reach::OwnFiles] {
+                    assert!(matches!(request_for_chat(forbidden, &json!({}), 0, reach, allow), Verdict::Refuse(_)), "{forbidden} {allow} {reach:?}");
+                }
+            }
+        }
     }
 }

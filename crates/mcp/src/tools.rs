@@ -111,6 +111,7 @@ pub const ASSISTANT_TOOLS: &[&str] = &[
     "assistant_send",
     "assistant_stop",
     "assistant_reset",
+    "assistant_switch",
     "assistant_close",
     "assistant_wait",
 ];
@@ -697,6 +698,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              approvals and clears the conversation history, evicted cursor and queued prompts, while leaving the person's unsent composer \
              draft and the design's geometry and undo history untouched. When `agent` is given (an agent id or display name from the \
              configured agents), switches that conversation's selected agent profile to it (refusing unknown names with the available list). \
+             When `model` is given, sets that conversation's requested model without overwriting the global saved model for that agent. \
              Returns `{document, reset: true, agent, ...}`. A lost reply is never sent again by this server. External MCP clients only; \
              not available in the in-app Assistant. Needs the desktop app: headless returns an error.",
             object(
@@ -704,6 +706,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "document": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "The tab: its `document` id, `tab_id`, path or title from `assistant_list` (default: the active tab)"},
                     "conversation": {"type": "string", "enum": ["main", "dedicated"], "description": "Optional conversation on the resolved tab: `dedicated` or `main` (`main` addresses the shared Main conversation when Keep one chat across design tabs is on — refused if that tab does not hold Main — or that tab's own conversation when off; refused for `dedicated` if none is open on that tab)"},
                     "agent": {"type": "string", "minLength": 1, "description": "Optional agent id or display name to switch that conversation to"},
+                    "model": {"type": "string", "minLength": 1, "description": "Optional model id for that conversation (overrides the agent's global saved model without overwriting it)"},
                 }),
                 &[],
             ),
@@ -716,7 +719,9 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              the same time as Main and as the dedicated assistants of other tabs. The tab may be in the background, the person's panel \
              keeps the conversation it shows, and the agent starts with the first `assistant_send` (`conversation: \"dedicated\"`), so to \
              run several at once: open one per tab, send each its task, then `assistant_wait` with `documents`. A tab that already has \
-             one keeps it (`opened: false`). `agent` picks the agent by id or display name (Main's when left out). Refused when Preferences \
+             one keeps it (`opened: false`), and if it is idle with the same agent and `model` is given, updates its requested model. \
+             `agent` picks the agent by id or display name (Main's when left out); `model` overrides that dedicated assistant's model \
+             without overwriting the global saved model. Refused when Preferences \
              > Keep one chat across design tabs is off (each tab then has its own Assistant), when that design or one it links is \
              already under another dedicated assistant, and while Main works on that tab. Open the design first if it has no tab. \
              External MCP clients only; not available in the in-app Assistant. Needs the desktop app: headless returns an error.",
@@ -724,8 +729,27 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                 json!({
                     "document": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "The tab: its `document` id, `tab_id`, path or title from `assistant_list` (default: the active tab)"},
                     "agent": {"type": "string", "minLength": 1, "description": "Optional agent id or display name it runs (default: Main's agent)"},
+                    "model": {"type": "string", "minLength": 1, "description": "Optional model id for this dedicated assistant (overrides the agent's global saved model without overwriting it)"},
                 }),
                 &[],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "assistant_switch",
+            "Switch tab ownership between Main and dedicated",
+            "Hand write ownership of a design tab with an open dedicated assistant between `main` and `dedicated` without closing the \
+             dedicated assistant or losing its history or backend. Switching to `main` refuses while that dedicated assistant is busy, \
+             starting, or has in-flight tool work, then yields its write lock so Main can edit that tab (and update links in parent \
+             assemblies). Switching to `dedicated` refuses while Main is actively working on that tab, then re-acquires the write lock. \
+             A lost reply is never sent again by this server. Available to external MCP clients and the shared Main assistant only; \
+             not available in dedicated or per-tab in-app Assistants. Needs the desktop app: headless returns an error.",
+            object(
+                json!({
+                    "document": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "The tab: its `document` id, `tab_id`, path or title from `assistant_list` (default: the active tab)"},
+                    "conversation": {"type": "string", "enum": ["main", "dedicated"], "description": "Target owner for the tab: `main` (yield dedicated lock while keeping it open) or `dedicated` (re-acquire its lock)"},
+                }),
+                &["conversation"],
             ),
             Effect::Edits,
         ),
@@ -2223,8 +2247,9 @@ fn assistant(b: &mut dyn Backend, tool: &str, a: &Map<String, Value>) -> Result<
         "assistant_list" => ("assistant.list", &[]),
         "assistant_read" => ("assistant.read", &["document", "conversation", "since", "limit", "summary_only", "include_model_summary"]),
         "assistant_send" => ("assistant.send", &["prompt", "document", "conversation"]),
-        "assistant_reset" => ("assistant.reset", &["document", "conversation", "agent"]),
-        "assistant_open" => ("assistant.open", &["document", "agent"]),
+        "assistant_reset" => ("assistant.reset", &["document", "conversation", "agent", "model"]),
+        "assistant_open" => ("assistant.open", &["document", "agent", "model"]),
+        "assistant_switch" => ("assistant.switch", &["document", "conversation"]),
         "assistant_close" => ("assistant.close", &["document"]),
         "assistant_wait" => {
             ("assistant.wait", &["document", "documents", "conversation", "since", "timeout_ms", "limit", "summary_only", "include_model_summary"])
@@ -2236,6 +2261,9 @@ fn assistant(b: &mut dyn Backend, tool: &str, a: &Map<String, Value>) -> Result<
     {
         return Err(format!("{tool}: `conversation` must be \"main\" or \"dedicated\""));
     }
+    if tool == "assistant_switch" && !matches!(a.get("conversation").and_then(Value::as_str), Some("main" | "dedicated")) {
+        return Err("assistant_switch: `conversation` must be \"main\" or \"dedicated\"".into());
+    }
     if tool == "assistant_send" && str_arg(a, "prompt").is_none_or(|p| p.trim().is_empty()) {
         return Err("assistant_send: `prompt` must be a non-empty string".into());
     }
@@ -2244,6 +2272,15 @@ fn assistant(b: &mut dyn Backend, tool: &str, a: &Map<String, Value>) -> Result<
         && str_arg(a, "agent").is_none_or(|s| s.trim().is_empty())
     {
         return Err(format!("{tool}: `agent` must be a non-empty string"));
+    }
+    if matches!(tool, "assistant_reset" | "assistant_open")
+        && a.get("model").is_some_and(|v| !v.is_null())
+        && str_arg(a, "model").is_none_or(|s| {
+            let trimmed = s.trim();
+            trimmed.is_empty() || trimmed.chars().any(char::is_whitespace)
+        })
+    {
+        return Err(format!("{tool}: `model` must be a non-empty string without whitespace"));
     }
     if tool == "assistant_wait" {
         let has = |k: &str| a.get(k).is_some_and(|v| !v.is_null());
@@ -2561,8 +2598,8 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
         "quit_app" => Err("`quit_app` is a tool, not a command: call it on its own".into()),
         "preferences" => Err("`preferences` is a tool, not a command: call it on its own".into()),
         "agent_cursor" => Err("`agent_cursor` is a tool, not a command: call it on its own".into()),
-        "assistant_list" | "assistant_read" | "assistant_send" | "assistant_stop" | "assistant_reset" | "assistant_wait" | "assistant_open"
-        | "assistant_close" => Err(format!("`{command}` is a tool, not a command: call it on its own")),
+        "assistant_list" | "assistant_read" | "assistant_send" | "assistant_stop" | "assistant_reset" | "assistant_switch" | "assistant_wait"
+        | "assistant_open" | "assistant_close" => Err(format!("`{command}` is a tool, not a command: call it on its own")),
         "version" => Err("`version` is a tool, not a command: call it on its own".into()),
         // An engine command: the step goes as it is.
         _ => Ok((String::new(), Value::Null, None)),

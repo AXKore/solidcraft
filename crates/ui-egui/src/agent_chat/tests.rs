@@ -11855,7 +11855,7 @@ fn bridge_recognizes_and_routes_dedicated_tabs_in_shared_mode() {
 
     // Switch back to Tab A so Tab B is in the background.
     crate::documents::switch(&mut app, 0);
-    let listed = bridge::list(&mut app).unwrap();
+    let listed = bridge::list(&mut app, None).unwrap();
     let tabs = listed["tabs"].as_array().unwrap();
     let row_a = tabs.iter().find(|t| t["title"] == "MainTab").unwrap();
     let row_b = tabs.iter().find(|t| t["document_id"] == tab_b_id).unwrap();
@@ -11867,6 +11867,7 @@ fn bridge_recognizes_and_routes_dedicated_tabs_in_shared_mode() {
     let sent = bridge::send(
         &mut app,
         &ctx,
+        None,
         crate::control_params::AssistantSend {
             prompt: "hello dedicated".into(),
             document: Some(crate::control_params::IdOrName::Name(tab_b_id.clone())),
@@ -11883,6 +11884,7 @@ fn bridge_recognizes_and_routes_dedicated_tabs_in_shared_mode() {
 
     let read = bridge::read(
         &mut app,
+        None,
         crate::control_params::AssistantRead { document: Some(crate::control_params::IdOrName::Name(tab_b_id.clone())), ..Default::default() },
     )
     .unwrap();
@@ -11890,6 +11892,7 @@ fn bridge_recognizes_and_routes_dedicated_tabs_in_shared_mode() {
 
     let stopped = bridge::stop(
         &mut app,
+        None,
         crate::control_params::AssistantStop { document: Some(crate::control_params::IdOrName::Name(tab_b_id.clone())), conversation: None },
     )
     .unwrap();
@@ -11897,10 +11900,12 @@ fn bridge_recognizes_and_routes_dedicated_tabs_in_shared_mode() {
 
     let reset = bridge::reset(
         &mut app,
+        None,
         crate::control_params::AssistantReset {
             document: Some(crate::control_params::IdOrName::Name(tab_b_id.clone())),
             conversation: None,
             agent: None,
+            model: None,
         },
     )
     .unwrap();
@@ -12396,8 +12401,9 @@ fn dedicated_assistant_refuses_nested_subtree_dedication() {
     for shown in [0, 1] {
         crate::documents::switch(&mut app, shown);
         for (tab, says) in [("Child", "is linked under a tab that has a dedicated assistant"), ("MasterAsm", "linked under that one already has")] {
-            let q = crate::control_params::AssistantOpen { document: Some(crate::control_params::IdOrName::Name(tab.into())), agent: None };
-            let err = super::bridge::open(&mut app, q).expect_err(says);
+            let q =
+                crate::control_params::AssistantOpen { document: Some(crate::control_params::IdOrName::Name(tab.into())), agent: None, model: None };
+            let err = super::bridge::open(&mut app, None, q).expect_err(says);
             assert!(err.contains(says), "{tab}: {err}");
             assert_eq!(dedicated_count(&app), 1, "{tab}");
         }
@@ -12869,7 +12875,13 @@ fn bridge_reset_of_parked_dedicated_groups_its_undo_on_the_working_child() {
 
     let reset = bridge::reset(
         &mut app,
-        crate::control_params::AssistantReset { document: Some(crate::control_params::IdOrName::Name(owner_id)), conversation: None, agent: None },
+        None,
+        crate::control_params::AssistantReset {
+            document: Some(crate::control_params::IdOrName::Name(owner_id)),
+            conversation: None,
+            agent: None,
+            model: None,
+        },
     )
     .unwrap();
     assert_eq!(reset["dedicated_chat"], true, "{reset}");
@@ -14352,7 +14364,8 @@ fn multi_assistant_follow_auto_disables_via_ui_and_mcp_and_restores_on_last_clos
 
     let opened_via_mcp = bridge::open(
         &mut app,
-        crate::control_params::AssistantOpen { document: Some(crate::control_params::IdOrName::Name(tab_a_doc)), agent: None },
+        None,
+        crate::control_params::AssistantOpen { document: Some(crate::control_params::IdOrName::Name(tab_a_doc)), agent: None, model: None },
     )
     .unwrap();
     assert_eq!(opened_via_mcp["opened"], true, "{opened_via_mcp}");
@@ -14369,7 +14382,7 @@ fn multi_assistant_follow_auto_disables_via_ui_and_mcp_and_restores_on_last_clos
     mcp_app.home.open = false;
     mcp_app.preferences.agent_shared_session = true;
     assert!(mcp_app.preferences.agent_follow_opened_tabs);
-    let opened = bridge::open(&mut mcp_app, crate::control_params::AssistantOpen::default()).unwrap();
+    let opened = bridge::open(&mut mcp_app, None, crate::control_params::AssistantOpen::default()).unwrap();
     assert_eq!(opened["opened"], true, "{opened}");
     let mcp_owner = mcp_app.docs.active_tab();
     assert!(mcp_app.preferences.agent_follow_opened_tabs, "saved preference must stay untouched via MCP");
@@ -14377,7 +14390,7 @@ fn multi_assistant_follow_auto_disables_via_ui_and_mcp_and_restores_on_last_clos
     assert!(!viewed_assistant_follows_opened_tabs(&mcp_app));
     assert!(!assistant_follows_opened_tabs(&mcp_app, Some(mcp_owner)));
 
-    let closed = bridge::close(&mut mcp_app, crate::control_params::AssistantClose::default()).unwrap();
+    let closed = bridge::close(&mut mcp_app, None, crate::control_params::AssistantClose::default()).unwrap();
     assert_eq!(closed["closed"], true, "{closed}");
     assert_eq!(dedicated_count(&mcp_app), 0);
     assert_eq!(mcp_app.docs.follow_opened_tabs_override, None);

@@ -50,8 +50,10 @@ pub struct Options {
     /// answers when called by name. Off (the library's default, and `solidcraft-cli mcp --all-tools`):
     /// every tool is listed.
     pub core_tools: bool,
-    /// Set by the in-app Assistant's gated control channel (`mcp.options`): external-only
-    /// [`crate::ASSISTANT_TOOLS`] are omitted from `tools/list`.
+    /// Set by an in-app Assistant's gated control channel (`mcp.options`) when it may not
+    /// orchestrate other tabs (dedicated assistants and per-tab mode): [`crate::ASSISTANT_TOOLS`]
+    /// are omitted from `tools/list`. The shared Main assistant leaves this off so it can
+    /// orchestrate dedicated tab assistants.
     pub in_app_assistant: bool,
     /// Step mode: `delta` defaults to true on `execute`, `call_command` and `batch`
     /// (`crate::step_delta`). Off: a call gets a delta only when it asks for one.

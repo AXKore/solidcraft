@@ -154,6 +154,16 @@ type ListingKey = (Protocol, String, bool, bool);
 /// Most endpoints' listings kept.
 const ENDPOINT_LISTINGS_CAP: usize = 128;
 
+/// The models last listed for an API endpoint `entry`, if any.
+pub(super) fn cached_endpoint_models<'a>(state: &'a State, entry: &agents::Entry) -> Option<&'a [acp::ModelInfo]> {
+    let protocol = entry.kind.protocol()?;
+    let key = listing_key(protocol, &entry.base_url, entry.key, entry.allow_insecure_http)?;
+    match state.endpoint_models.get(&key) {
+        Some(Ok(models)) => Some(models.as_slice()),
+        _ => None,
+    }
+}
+
 /// The listing of `base_url`, if that is an address. A key goes along only where it may be sent.
 fn listing_key(protocol: Protocol, base_url: &str, with_key: bool, allow_insecure_http: bool) -> Option<ListingKey> {
     let url = agents::normalize_url(base_url).ok().filter(|url| url.len() <= 4096)?;

@@ -504,23 +504,36 @@ pub(crate) struct AssistantStop {
     pub conversation: Option<ConversationParam>,
 }
 
-/// `assistant.reset {document?, conversation?, agent?}` (#24085, #26674): stop any running turn,
+/// `assistant.reset {document?, conversation?, agent?, model?}` (#24085, #26674): stop any running turn,
 /// clear the selected conversation to a fresh zero-context session (leaving the person's unsent
-/// composer text and the design geometry untouched), and optionally switch its agent profile.
+/// composer text and the design geometry untouched), and optionally switch its agent profile and/or
+/// requested model (without overwriting the agent's global saved model).
 #[derive(Deserialize)]
 pub(crate) struct AssistantReset {
     pub document: Option<IdOrName>,
     #[serde(default)]
     pub conversation: Option<ConversationParam>,
     pub agent: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
-/// `assistant.open {document?, agent?}`: give a tab a dedicated assistant, without showing it or
-/// connecting its agent.
+/// `assistant.open {document?, agent?, model?}`: give a tab a dedicated assistant, without showing it or
+/// connecting its agent, optionally choosing its agent and requested model.
 #[derive(Default, Deserialize)]
 pub(crate) struct AssistantOpen {
     pub document: Option<IdOrName>,
     pub agent: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+/// `assistant.switch {document?, conversation}`: hand ownership of a tab that has a dedicated
+/// assistant between `"main"` and `"dedicated"` without closing the dedicated assistant.
+#[derive(Deserialize)]
+pub(crate) struct AssistantSwitch {
+    pub document: Option<IdOrName>,
+    pub conversation: ConversationParam,
 }
 
 /// `assistant.close {document?}`: close a tab's dedicated assistant.

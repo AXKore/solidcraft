@@ -1175,10 +1175,10 @@ fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest)
             None => run(app, None),
         };
     }
-    let in_chat_turn = req.chat_turn.is_some();
+    let chat_turn = req.chat_turn.as_ref();
     let strip_document = !req.method.starts_with("assistant.") && req.params.get("document").is_some();
     if scope.is_none() && level.is_none() && !strip_document {
-        return dispatch(app, ctx, &req.method, &req.params, in_chat_turn);
+        return dispatch(app, ctx, &req.method, &req.params, chat_turn);
     }
     let mut p = req.params.clone();
     if let Some(o) = p.as_object_mut() {
@@ -1191,8 +1191,8 @@ fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest)
         }
     }
     let run = |app: &mut SolveApp| match level {
-        Some(level) => dispatch_checked(app, ctx, &req.method, &p, level, in_chat_turn),
-        None => dispatch(app, ctx, &req.method, &p, in_chat_turn),
+        Some(level) => dispatch_checked(app, ctx, &req.method, &p, level, chat_turn),
+        None => dispatch(app, ctx, &req.method, &p, chat_turn),
     };
     match scope {
         Some(scope) => vfs::scoped(Some(scope), || run(app)),
@@ -1216,13 +1216,20 @@ pub(crate) fn request_param_check(method: &str, params: &Value) -> Result<Option
 /// `dispatch` of an `engine.execute`, `engine.batch` or `engine.script` with its commands checked
 /// at `level`, echoed in the reply as `param_check`, so a client can tell an app that checked
 /// from an older one that ignored the field. The session goes back to its own level afterwards.
-fn dispatch_checked(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, level: ParamCheck, in_chat_turn: bool) -> Outcome {
+fn dispatch_checked(
+    app: &mut SolveApp,
+    ctx: &egui::Context,
+    method: &str,
+    p: &Value,
+    level: ParamCheck,
+    chat_turn: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Outcome {
     let mut out = if switches_design(p).is_some() {
-        switch_checked(app, ctx, method, p, level, in_chat_turn)
+        switch_checked(app, ctx, method, p, level, chat_turn)
     } else {
         let own = app.session.param_check;
         app.session.param_check = level;
-        let out = dispatch(app, ctx, method, p, in_chat_turn);
+        let out = dispatch(app, ctx, method, p, chat_turn);
         app.session.param_check = own;
         out
     };
@@ -1234,12 +1241,19 @@ fn dispatch_checked(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &V
 
 /// A command that switches to another design, checked at `level` before it runs: it runs at the
 /// app's own level, since the session it leaves and the one it brings in each keep theirs.
-fn switch_checked(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, level: ParamCheck, in_chat_turn: bool) -> Outcome {
+fn switch_checked(
+    app: &mut SolveApp,
+    ctx: &egui::Context,
+    method: &str,
+    p: &Value,
+    level: ParamCheck,
+    chat_turn: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Outcome {
     let warnings = match contract_check_before_run(command(p).unwrap_or_default(), p.get("params").unwrap_or(&Value::Null), level) {
         Ok(warnings) => warnings,
         Err(e) => return err(e),
     };
-    let mut out = dispatch(app, ctx, method, p, in_chat_turn);
+    let mut out = dispatch(app, ctx, method, p, chat_turn);
     if let Outcome::Done(v) = &mut out {
         add_param_warnings(v, warnings);
     }
@@ -1293,7 +1307,14 @@ fn document_selection(app: &mut SolveApp, in_chat_turn: bool) -> Value {
     }
 }
 
-fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in_chat_turn: bool) -> Outcome {
+fn dispatch(
+    app: &mut SolveApp,
+    ctx: &egui::Context,
+    method: &str,
+    p: &Value,
+    chat_turn: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Outcome {
+    let in_chat_turn = chat_turn.is_some();
     crate::render_workspace::sync_backend(app);
     match method {
         "ui.blur" => ui_blur(app, ctx, p),
@@ -1433,15 +1454,16 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in
         },
         "ui.prefs" => wrap(crate::prefs::control(app, p)),
         "ui.agent_chat" => wrap(crate::agent_chat::control(app, ctx, p)),
-        // The Assistant bridge for an external harness (#23624): the app's own methods, which the
-        // chat's gate never lets the Assistant itself call, and no engine command.
-        "assistant.list" => wrap(crate::agent_chat::bridge::list(app)),
-        "assistant.read" => with(p, |q| wrap(crate::agent_chat::bridge::read(app, q))),
-        "assistant.send" => with(p, |q| wrap(crate::agent_chat::bridge::send(app, ctx, q))),
-        "assistant.stop" => with(p, |q| wrap(crate::agent_chat::bridge::stop(app, q))),
-        "assistant.reset" => with(p, |q| wrap(crate::agent_chat::bridge::reset(app, q))),
-        "assistant.open" => with(p, |q| wrap(crate::agent_chat::bridge::open(app, q))),
-        "assistant.close" => with(p, |q| wrap(crate::agent_chat::bridge::close(app, q))),
+        // The Assistant bridge (#23624): the app's own methods, exposed only to external MCP
+        // clients and (in shared-session mode) the Main assistant for orchestrating dedicated tabs.
+        "assistant.list" => wrap(crate::agent_chat::bridge::list(app, chat_turn)),
+        "assistant.read" => with(p, |q| wrap(crate::agent_chat::bridge::read(app, chat_turn, q))),
+        "assistant.send" => with(p, |q| wrap(crate::agent_chat::bridge::send(app, ctx, chat_turn, q))),
+        "assistant.stop" => with(p, |q| wrap(crate::agent_chat::bridge::stop(app, chat_turn, q))),
+        "assistant.reset" => with(p, |q| wrap(crate::agent_chat::bridge::reset(app, chat_turn, q))),
+        "assistant.open" => with(p, |q| wrap(crate::agent_chat::bridge::open(app, chat_turn, q))),
+        "assistant.switch" => with(p, |q| wrap(crate::agent_chat::bridge::switch(app, chat_turn, q))),
+        "assistant.close" => with(p, |q| wrap(crate::agent_chat::bridge::close(app, chat_turn, q))),
         "ui.help" => with(p, |q| ui_help(app, ctx, q)),
         "ui.selectOther" => wrap(crate::select_other::control(app, p)),
         "ui.menuPick" => with(p, |q: params::MenuPick| wrap(crate::context_menu::pick(app, &q.item))),
@@ -5046,6 +5068,7 @@ pub(crate) mod tests {
             ("assistant.stop", json!({})),
             ("assistant.reset", json!({})),
             ("assistant.open", json!({})),
+            ("assistant.switch", json!({"conversation": "main"})),
             ("assistant.close", json!({})),
             ("assistant.wait", json!({})),
         ] {
