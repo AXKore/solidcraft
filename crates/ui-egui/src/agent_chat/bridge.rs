@@ -82,6 +82,13 @@ fn effective_conversation(caller: Caller, conversation: Option<ConversationParam
     }
 }
 
+fn require_caller_document<'a>(caller: Caller, document: Option<&'a IdOrName>, method: &str) -> Result<Option<&'a IdOrName>, String> {
+    if caller == Caller::Main && document.is_none() {
+        return Err(format!("{method}: the Main Assistant must name the target tab with `document` (see `assistant.list`)"));
+    }
+    Ok(document)
+}
+
 fn validate_model(raw: &str, method: &str) -> Result<String, String> {
     let model = raw.trim();
     if model.is_empty() || model.chars().any(char::is_whitespace) || !super::model_id_valid(model) {
@@ -93,6 +100,41 @@ fn validate_model(raw: &str, method: &str) -> Result<String, String> {
 fn main_busy_on_tab(app: &SolveApp, tab_id: u64) -> bool {
     let main = super::main_chat(app);
     main.has_active_turn() && main.target_tab().unwrap_or_else(|| app.docs.current_tab()) == tab_id
+}
+
+fn req_belongs_to_turn_on_tab(app: &SolveApp, req: &ControlRequest, turn: &TurnToken, tab_id: u64) -> bool {
+    req.chat_turn.as_ref().is_some_and(|t| Arc::ptr_eq(t, turn))
+        && match crate::documents::resolve_request_tab(app, req) {
+            Ok(crate::documents::RequestTab::Active) => tab_id == app.docs.current_tab(),
+            Ok(crate::documents::RequestTab::Background(t)) => t == tab_id,
+            Err(_) => false,
+        }
+}
+
+fn main_has_command_work_on_tab(app: &SolveApp, tab_id: u64) -> bool {
+    let Some(turn) = super::main_chat(app).active_turn() else {
+        return false;
+    };
+    let queued_held =
+        app.chat_jobs.held.iter().chain(&app.control_held).any(|req| req_belongs_to_turn_on_tab(app, req, &turn, tab_id));
+    if queued_held {
+        return true;
+    }
+    if tab_id == app.docs.current_tab() {
+        app.chat_jobs.job.as_ref().is_some_and(|job| job.belongs_to_turn(&turn))
+            || app.chat_jobs.answering.iter().any(|job| job.belongs_to_turn(&turn))
+            || app.control_job.as_ref().is_some_and(|job| job.belongs_to_turn(&turn))
+            || app.control_answering.iter().any(|job| job.belongs_to_turn(&turn))
+    } else {
+        app.docs.slot_for_tab(tab_id).is_some_and(|slot| slot.jobs.chat_jobs.has_turn_work(&turn))
+    }
+}
+
+fn main_busy_for_caller(app: &SolveApp, caller: Caller, tab_id: u64) -> bool {
+    match caller {
+        Caller::Main => main_has_command_work_on_tab(app, tab_id),
+        Caller::External | Caller::Dedicated => main_busy_on_tab(app, tab_id),
+    }
 }
 
 fn set_dedicated_yielded(app: &mut SolveApp, tab: &Tab, yielded: bool) {
@@ -956,6 +998,7 @@ pub(crate) fn send(app: &mut SolveApp, ctx: &egui::Context, chat_turn: Option<&T
     require_shown(app)?;
     let caller = require_caller(app, chat_turn, "assistant.send")?;
     let conversation = effective_conversation(caller, q.conversation, "assistant.send")?;
+    let document = require_caller_document(caller, q.document.as_ref(), "assistant.send")?;
     let prompt = q.prompt.trim().to_string();
     if prompt.is_empty() {
         return Err("assistant.send: `prompt` must be a non-empty string".into());
@@ -968,12 +1011,12 @@ pub(crate) fn send(app: &mut SolveApp, ctx: &egui::Context, chat_turn: Option<&T
     let default_agent = app.preferences.agent_default.clone();
     let open = tabs(app);
     let shared_owner = shared_owner_tab(app, &open);
-    let tab = resolve(&open, q.document.as_ref())?;
+    let tab = resolve(&open, document)?;
     let target = resolve_conversation(shared, &open, tab, shared_owner, conversation, "assistant.send")?;
     let planned = with_resolved_conversation(app, tab, conversation, target, shared, |chat, _| plan(chat)).ok_or_else(gone)??;
     let was_yielded = target == WaitConversation::Dedicated && tab.dedicated_yielded_to_main;
     if was_yielded {
-        if main_busy_on_tab(app, tab.tab_id) {
+        if main_busy_for_caller(app, caller, tab.tab_id) {
             return Err("assistant.send: the Main Assistant is working on that tab: wait for it to finish (`assistant.wait`) or stop it first".into());
         }
         set_dedicated_yielded(app, tab, false);
@@ -1030,12 +1073,13 @@ pub(crate) fn stop(app: &mut SolveApp, chat_turn: Option<&TurnToken>, q: Assista
     require_shown(app)?;
     let caller = require_caller(app, chat_turn, "assistant.stop")?;
     let conversation = effective_conversation(caller, q.conversation, "assistant.stop")?;
+    let document = require_caller_document(caller, q.document.as_ref(), "assistant.stop")?;
     let shared = app.preferences.agent_shared_session;
     let entries = agents::entries(app);
     let default_agent = app.preferences.agent_default.clone();
     let tabs = tabs(app);
     let shared_owner = shared_owner_tab(app, &tabs);
-    let tab = resolve(&tabs, q.document.as_ref())?;
+    let tab = resolve(&tabs, document)?;
     let target = resolve_conversation(shared, &tabs, tab, shared_owner, conversation, "assistant.stop")?;
     let (stopping, dropped) = with_resolved_conversation(app, tab, conversation, target, shared, |chat, _| match chat.state() {
         State::Busy => (true, false),
@@ -1178,10 +1222,11 @@ pub(crate) fn reset(app: &mut SolveApp, chat_turn: Option<&TurnToken>, q: Assist
     require_shown(app)?;
     let caller = require_caller(app, chat_turn, "assistant.reset")?;
     let conversation = effective_conversation(caller, q.conversation, "assistant.reset")?;
+    let document = require_caller_document(caller, q.document.as_ref(), "assistant.reset")?;
     let shared = app.preferences.agent_shared_session;
     let open = tabs(app);
     let shared_owner = shared_owner_tab(app, &open);
-    let tab = resolve(&open, q.document.as_ref())?;
+    let tab = resolve(&open, document)?;
     let target = resolve_conversation(shared, &open, tab, shared_owner, conversation, "assistant.reset")?;
     let entries = agents::entries(app);
     let switch_agent = match q.agent.as_deref() {
@@ -1367,7 +1412,8 @@ fn is_running(chat: &AgentChat) -> bool {
 /// with the same (or unspecified) agent and a new `model`, its requested model is updated.
 pub(crate) fn open(app: &mut SolveApp, chat_turn: Option<&TurnToken>, q: AssistantOpen) -> Result<Value, String> {
     require_shown(app)?;
-    require_caller(app, chat_turn, "assistant.open")?;
+    let caller = require_caller(app, chat_turn, "assistant.open")?;
+    let document = require_caller_document(caller, q.document.as_ref(), "assistant.open")?;
     if !app.preferences.agent_shared_session {
         return Err(
             "assistant.open: Keep one chat across design tabs is off, so every tab already has an Assistant of its own: use `assistant.send` \
@@ -1376,7 +1422,7 @@ pub(crate) fn open(app: &mut SolveApp, chat_turn: Option<&TurnToken>, q: Assista
         );
     }
     let open = tabs(app);
-    let tab = resolve(&open, q.document.as_ref())?;
+    let tab = resolve(&open, document)?;
     let entries = agents::entries(app);
     let default_agent = app.preferences.agent_default.clone();
     let agent = match q.agent.as_deref() {
@@ -1389,7 +1435,7 @@ pub(crate) fn open(app: &mut SolveApp, chat_turn: Option<&TurnToken>, q: Assista
     };
     let opened = !tab.dedicated_chat;
     if opened {
-        if main_busy_on_tab(app, tab.tab_id) {
+        if main_busy_for_caller(app, caller, tab.tab_id) {
             return Err("assistant.open: the Main Assistant is working on that tab: wait for it to finish (`assistant.wait`) or stop it first".into());
         }
         super::open_dedicated_behind(app, tab.tab_id, agent, model).map_err(|conflict| match conflict {
@@ -1456,14 +1502,15 @@ pub(crate) fn open(app: &mut SolveApp, chat_turn: Option<&TurnToken>, q: Assista
 /// has an open dedicated assistant without closing it or losing its history or backend.
 pub(crate) fn switch(app: &mut SolveApp, chat_turn: Option<&TurnToken>, q: AssistantSwitch) -> Result<Value, String> {
     require_shown(app)?;
-    require_caller(app, chat_turn, "assistant.switch")?;
+    let caller = require_caller(app, chat_turn, "assistant.switch")?;
+    let document = require_caller_document(caller, q.document.as_ref(), "assistant.switch")?;
     if !app.preferences.agent_shared_session {
         return Err("assistant.switch: Keep one chat across design tabs is off, so every tab has only its own Assistant".into());
     }
     let entries = agents::entries(app);
     let default_agent = app.preferences.agent_default.clone();
     let open = tabs(app);
-    let tab = resolve(&open, q.document.as_ref())?;
+    let tab = resolve(&open, document)?;
     if !tab.dedicated_chat {
         return Err(format!("assistant.switch: tab `{}` has no dedicated assistant", clip(&tab.title, 80)));
     }
@@ -1487,7 +1534,7 @@ pub(crate) fn switch(app: &mut SolveApp, chat_turn: Option<&TurnToken>, q: Assis
             }
         }
         ConversationParam::Dedicated => {
-            if main_busy_on_tab(app, tab.tab_id) {
+            if main_busy_for_caller(app, caller, tab.tab_id) {
                 return Err(
                     "assistant.switch: the Main Assistant is working on that tab: wait for it to finish (`assistant.wait`) or stop it first".into()
                 );
@@ -1514,9 +1561,10 @@ pub(crate) fn switch(app: &mut SolveApp, chat_turn: Option<&TurnToken>, q: Assis
 /// while a message, a draft or files wait in it.
 pub(crate) fn close(app: &mut SolveApp, chat_turn: Option<&TurnToken>, q: AssistantClose) -> Result<Value, String> {
     require_shown(app)?;
-    require_caller(app, chat_turn, "assistant.close")?;
+    let caller = require_caller(app, chat_turn, "assistant.close")?;
+    let document = require_caller_document(caller, q.document.as_ref(), "assistant.close")?;
     let open = tabs(app);
-    let tab = resolve(&open, q.document.as_ref())?;
+    let tab = resolve(&open, document)?;
     let mut stopped = false;
     if tab.dedicated_chat {
         let (waiting, running) = with_wait_conversation(app, tab, WaitConversation::Dedicated, |chat, _| {
@@ -4203,5 +4251,73 @@ mod tests {
         app.agent_chat.typed_model = Some("bad-acp".into());
         app.agent_chat.on_event(Event::ConfigOptionFinished { id: "model".into(), result: Err("rejected".into()) });
         assert_eq!(app.agent_chat.requested_model, None);
+    }
+
+    #[test]
+    fn main_requires_document_and_can_open_switch_when_no_main_commands_pending_on_tab() {
+        let (mut app, _probe, ctx) = fixture();
+        app.preferences.agent_shared_session = true;
+        app.session.doc_mut().name = "Shown".into();
+        let shown_tab = app.docs.current_tab();
+
+        send_to(&mut app, &ctx, None, "main active on Shown").unwrap();
+        let main_turn = app.agent_chat.active_turn().expect("main turn");
+
+        for (label, res) in [
+            ("send", super::send(&mut app, &ctx, Some(&main_turn), AssistantSend { prompt: "x".into(), document: None, conversation: None })),
+            ("stop", super::stop(&mut app, Some(&main_turn), AssistantStop { document: None, conversation: None })),
+            (
+                "reset",
+                super::reset(&mut app, Some(&main_turn), AssistantReset { document: None, conversation: None, agent: None, model: None }),
+            ),
+            ("open", super::open(&mut app, Some(&main_turn), AssistantOpen { document: None, agent: None, model: None })),
+            ("switch", super::switch(&mut app, Some(&main_turn), AssistantSwitch { document: None, conversation: ConversationParam::Dedicated })),
+            ("close", super::close(&mut app, Some(&main_turn), AssistantClose { document: None })),
+        ] {
+            let err = res.expect_err(&format!("{label} without document must fail for Main"));
+            assert!(err.contains("`document`"), "{label}: {err}");
+        }
+
+        // While Main's own turn is active on `Shown` with a queued command in `chat_jobs.held`,
+        // `assistant.open` on `Shown` is still refused.
+        let (mut held_req, _held_rx) = ControlRequest::new("engine.execute", json!({"command": "solid.box"}));
+        held_req.chat_turn = Some(Arc::clone(&main_turn));
+        app.chat_jobs.held.push_back(held_req);
+        let busy_err = super::open(&mut app, Some(&main_turn), AssistantOpen { document: doc("Shown"), agent: None, model: None })
+            .expect_err("pending Main command blocks open");
+        assert!(busy_err.contains("Main Assistant is working"), "{busy_err}");
+        app.chat_jobs.held.clear();
+
+        // Once Main has no queued or running CAD commands on `Shown`, Main can open Dedicated on `Shown`
+        // and switch back and forth within `with_tool_request` leaving `active_tool_turn` empty everywhere.
+        let opened = super::open(&mut app, Some(&main_turn), AssistantOpen { document: doc("Shown"), agent: None, model: None })
+            .expect("Main opens Dedicated on active tab when idle of CAD commands");
+        assert_eq!(opened["opened"], true, "{opened}");
+        assert_eq!(app.docs.current_tab(), shown_tab);
+        if let Some(d) = app.docs.active_tab_dedicated_chat.as_deref_mut() {
+            d.backend = Some(Box::new(Probe::default()));
+            d.state = Some(State::Ready);
+        }
+
+        // Switch Main -> Dedicated through `with_tool_request` and verify `active_tool_turn` clears on both.
+        super::super::with_tool_request(&mut app, Some(&main_turn), |app| {
+            super::switch(app, Some(&main_turn), AssistantSwitch { document: doc("Shown"), conversation: ConversationParam::Dedicated })
+        })
+        .expect("switch to dedicated");
+        assert!(app.docs.viewing_dedicated);
+        assert!(app.agent_chat.active_tool_turn.is_none(), "displayed Dedicated active_tool_turn cleared");
+        assert!(app.docs.shared_agent_chat.as_ref().is_some_and(|m| m.active_tool_turn.is_none()), "parked Main active_tool_turn cleared");
+
+        // Switch Dedicated -> Main through `with_tool_request` and verify `active_tool_turn` clears on both.
+        super::super::with_tool_request(&mut app, Some(&main_turn), |app| {
+            super::switch(app, Some(&main_turn), AssistantSwitch { document: doc("Shown"), conversation: ConversationParam::Main })
+        })
+        .expect("switch back to main");
+        assert!(!app.docs.viewing_dedicated);
+        assert!(app.agent_chat.active_tool_turn.is_none(), "displayed Main active_tool_turn cleared");
+        assert!(
+            app.docs.active_tab_dedicated_chat.as_ref().is_some_and(|d| d.active_tool_turn.is_none()),
+            "parked Dedicated active_tool_turn cleared"
+        );
     }
 }

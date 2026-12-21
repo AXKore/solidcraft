@@ -921,6 +921,7 @@ impl AgentChat {
     /// when switching between them in the same tab (#25499).
     pub(crate) fn swap_panel_shell(&mut self, other: &mut Self) {
         std::mem::swap(&mut self.open, &mut other.open);
+        std::mem::swap(&mut self.active_tool_turn, &mut other.active_tool_turn);
         std::mem::swap(&mut self.panel_rect, &mut other.panel_rect);
         std::mem::swap(&mut self.drop_rect, &mut other.drop_rect);
         std::mem::swap(&mut self.settings, &mut other.settings);
