@@ -2991,6 +2991,6 @@ mod tests {
         app.agent_chat.state = Some(State::Ready);
         poll_waits(&mut app, &ctx);
         let settled = rx.try_recv().expect("pre-placed wait settles after switch");
-        assert!(settled["result"]["items"].as_array().unwrap().iter().any(|i| i["text"] == "while waited"), "{settled}");
+        assert_eq!(settled["result"]["queued"], 1, "{settled}");
     }
 }
