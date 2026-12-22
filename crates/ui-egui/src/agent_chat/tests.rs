@@ -12950,6 +12950,33 @@ fn main_set_aside_closes_the_tab_it_opened_and_keeps_its_conversation() {
     assert!(app.docs.closing_busy.is_none());
 }
 
+/// `then_activate` names where the Assistant goes on. It changes the tab shown only when the
+/// Assistant shows the tabs it opens; a client that is no Assistant turn still shows the one it names.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_assistant_working_behind_does_not_change_the_tab_shown_as_it_closes_one() {
+    for follows in [false, true] {
+        let (mut app, _script, [start, dedicated, behind], turn) = main_working_behind_a_dedicated_assistant();
+        if follows {
+            app.preferences.agent_follow_opened_tabs = true;
+        } else {
+            app.preferences.agent_follow_opened_tabs = false;
+        }
+        let start_id = app.docs.slot_for_tab(start).unwrap().session.document_id.clone();
+        crate::documents::close_clean_tab(&mut app, behind, &json!({"then_activate": start_id}), Some(&turn)).unwrap();
+        assert_eq!(app.docs.current_tab(), if follows { start } else { dedicated }, "follows {follows}");
+        assert!(turn.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(main_chat(&app).target_tab(), Some(start), "follows {follows}: Main goes on there");
+    }
+    let (mut app, ..) = main_working_behind_a_dedicated_assistant();
+    let mut free = solidcraft_engine::Session::default();
+    free.mark_saved();
+    crate::documents::open_tab_behind(&mut app, free).unwrap();
+    let (free, start) = (app.docs.slot(2).unwrap().tab, app.docs.slot(0).unwrap().session.document_id.clone());
+    crate::documents::close_clean_tab(&mut app, free, &json!({"then_activate": start}), None).unwrap();
+    assert_eq!(app.session.document_id, start, "asked for by a client of its own");
+}
+
 /// Nobody else closes the tab Main works on while a dedicated assistant is shown: another caller is
 /// refused, and the person is asked first, as for the conversation shown.
 #[cfg(not(target_arch = "wasm32"))]

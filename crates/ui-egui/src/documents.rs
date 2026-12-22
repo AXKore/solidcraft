@@ -3771,11 +3771,14 @@ pub(crate) fn close_clean_tab(
             .unwrap_or_else(|| main_goes_on_in(app, tab_id));
         crate::agent_chat::rebind_turn_to_background_tab_for(app, turn, landing);
     }
+    // An Assistant that does not show the tabs it opens does not change the tab shown either: it
+    // goes on in that design behind, as after its `document.activate`.
+    let shows = turn.is_none_or(|_| app.preferences.agent_follow_opened_tabs);
     close_with_next(app, at, false, discard, None);
     if app.docs.tab_open(tab_id) {
         return Err("the targeted design could not be closed".into());
     }
-    if let Some(target_tab) = activate_after
+    if let Some(target_tab) = activate_after.filter(|_| shows)
         && let Some(new_idx) = app.docs.tab_index(target_tab)
         && new_idx != app.docs.active
     {
