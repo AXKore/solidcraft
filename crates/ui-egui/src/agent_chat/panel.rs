@@ -314,8 +314,6 @@ pub struct PanelView {
     pub viewing_dedicated: bool,
     /// Whether Main is currently busy on another tab regardless of active view (#25499).
     pub main_busy_elsewhere: Option<(usize, String)>,
-    /// Number of open tabs currently owning a dedicated assistant (#25499).
-    pub dedicated_count: usize,
     /// Switch to design tabs opened by the Assistant (`agent_follow_opened_tabs`).
     pub follow_opened_tabs: bool,
 }
@@ -359,7 +357,6 @@ impl PanelView {
             active_dedicated: app.docs.active_dedicated_chat,
             viewing_dedicated: app.docs.viewing_dedicated,
             main_busy_elsewhere: super::main_busy_other_tab(app),
-            dedicated_count: super::dedicated_count(app),
             follow_opened_tabs: app.preferences.agent_follow_opened_tabs,
         }
     }
@@ -1486,17 +1483,6 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
     let composer = Container::new(ui.ctx(), Surface::Viewport).edge("sc_agent_chat_composer", Edge::Bottom);
     let composer = composer.resizable(false).show_separator_line(false).frame(frame).show(ui, |ui| {
         let footer = ui_kit::assistant_composer_footer(ui, |ui| {
-            if view.shared_session && view.dedicated_count >= 3 {
-                let count = view.dedicated_count.to_string();
-                let banner = ui_kit::assistant_banner(ui, ui_kit::AssistantTone::Warning, |ui| {
-                    ui.label(
-                        RichText::new(tr!("ui.agent_chat_many_dedicated_warning", count = &count))
-                            .color(Tokens::get().text)
-                            .size(Tokens::get().font_small),
-                    );
-                });
-                solidcraft_ui_registry::publish_rect("agent_chat:many_dedicated_banner", banner.response.rect);
-            }
             if view.shared_session && view.active_dedicated && !view.viewing_dedicated {
                 let banner = ui_kit::assistant_banner(ui, ui_kit::AssistantTone::Warning, |ui| {
                     ui.label(RichText::new(tr!("ui.agent_chat_dedicated_locked_banner")).color(Tokens::get().text).size(Tokens::get().font_small));
@@ -4441,7 +4427,6 @@ mod tests {
             active_dedicated: false,
             viewing_dedicated: false,
             main_busy_elsewhere: None,
-            dedicated_count: 0,
             follow_opened_tabs: true,
         }
     }
