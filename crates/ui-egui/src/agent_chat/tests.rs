@@ -11687,6 +11687,7 @@ fn dedicated_assistant_write_locks_tab_and_linked_paths_against_main() {
     app.agent_chat.backend = Some(Box::new(ded_script.clone()));
     app.agent_chat.state = Some(State::Ready);
     crate::documents::switch(&mut app, 0);
+    set_viewed_follow_opened_tabs(&mut app, true);
     assert!(app.docs.slot(1).unwrap().dedicated_chat);
 
     // Main turn starts on AsmA (Tab 0): cross-tab edit_in_place & update_links targeting PartB are refused.
@@ -12183,6 +12184,7 @@ fn dedicated_assistant_subtree_write_locks_descendants_against_main() {
 
     crate::documents::open_tab(&mut app, child_sess).unwrap();
     crate::documents::switch(&mut app, 0);
+    set_viewed_follow_opened_tabs(&mut app, true);
     assert!(app.docs.slot(1).unwrap().dedicated_chat);
     assert!(!app.docs.slot(2).unwrap().dedicated_chat);
 
@@ -12688,6 +12690,7 @@ fn dedicated_activate_from_its_shown_assembly_moves_its_turn_to_the_part() {
     let (dir, parts) = linked_parts(&mut app, "dedicated-activate-follows", 1, true);
     let (part_tab, part_id, _) = parts[0].clone();
     open_dedicated_chat(&mut app, None);
+    set_viewed_follow_opened_tabs(&mut app, true);
     let ded_script = Script::default();
     app.agent_chat.backend = Some(Box::new(ded_script.clone()));
     app.agent_chat.state = Some(State::Ready);
@@ -12724,6 +12727,7 @@ fn dedicated_activate_clears_idle_main_picks_of_the_design_left() {
     let owner_tab = app.docs.active_tab();
     let (dir, parts) = linked_parts(&mut app, "dedicated-activate-main-picks", 2, true);
     open_dedicated_chat(&mut app, None);
+    set_viewed_follow_opened_tabs(&mut app, true);
     let ded_script = Script::default();
     app.agent_chat.backend = Some(Box::new(ded_script.clone()));
     app.agent_chat.state = Some(State::Ready);
@@ -14314,6 +14318,305 @@ fn two_owners_isolate_relative_links_and_network_path_alias_in_shared_cache() {
         assert!(!local_sub.member_tabs.contains(&22), "local owner cannot follow unallowed network alias");
         assert!(host_sub.member_tabs.contains(&22), "same-host owner must resolve network alias after local owner");
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn multi_assistant_follow_auto_disables_via_ui_and_mcp_and_restores_on_last_close() {
+    use crate::documents::FollowOpenedTabsOwner;
+
+    // UI path: opening the first dedicated assistant disables follow for all assistants without
+    // overwriting `preferences.agent_follow_opened_tabs`; opening a second preserves an explicit choice.
+    let (mut app, _main_script, _ctx) = app_with_script();
+    app.home.open = false;
+    app.preferences.agent_shared_session = true;
+    assert!(app.preferences.agent_follow_opened_tabs);
+    assert_eq!(app.docs.follow_opened_tabs_override, None);
+    let tab_a_doc = app.session.document_id.clone();
+
+    let tab_b = solidcraft_engine::Session::default();
+    crate::documents::open_tab(&mut app, tab_b).unwrap();
+    let tab_b_id = app.docs.active_tab();
+
+    open_dedicated_chat(&mut app, None);
+    assert!(app.preferences.agent_follow_opened_tabs, "saved preference must stay untouched");
+    assert_eq!(app.docs.follow_opened_tabs_override, Some(FollowOpenedTabsOwner::None));
+    assert!(!viewed_assistant_follows_opened_tabs(&app));
+    assert!(!assistant_follows_opened_tabs(&app, None));
+    assert!(!assistant_follows_opened_tabs(&app, Some(tab_b_id)));
+
+    set_viewed_follow_opened_tabs(&mut app, true);
+    assert_eq!(app.docs.follow_opened_tabs_override, Some(FollowOpenedTabsOwner::Dedicated(tab_b_id)));
+
+    let opened_via_mcp = bridge::open(
+        &mut app,
+        crate::control_params::AssistantOpen { document: Some(crate::control_params::IdOrName::Name(tab_a_doc)), agent: None },
+    )
+    .unwrap();
+    assert_eq!(opened_via_mcp["opened"], true, "{opened_via_mcp}");
+    assert_eq!(dedicated_count(&app), 2);
+    assert_eq!(
+        app.docs.follow_opened_tabs_override,
+        Some(FollowOpenedTabsOwner::Dedicated(tab_b_id)),
+        "opening a second dedicated assistant must preserve the explicit choice"
+    );
+
+    // MCP path from clean state: `bridge::open` (via `open_dedicated_behind`) auto-disables without
+    // modifying `preferences.agent_follow_opened_tabs`, and closing the last dedicated restores it.
+    let (mut mcp_app, _mcp_script, _mcp_ctx) = app_with_script();
+    mcp_app.home.open = false;
+    mcp_app.preferences.agent_shared_session = true;
+    assert!(mcp_app.preferences.agent_follow_opened_tabs);
+    let opened = bridge::open(&mut mcp_app, crate::control_params::AssistantOpen::default()).unwrap();
+    assert_eq!(opened["opened"], true, "{opened}");
+    let mcp_owner = mcp_app.docs.active_tab();
+    assert!(mcp_app.preferences.agent_follow_opened_tabs, "saved preference must stay untouched via MCP");
+    assert_eq!(mcp_app.docs.follow_opened_tabs_override, Some(FollowOpenedTabsOwner::None));
+    assert!(!viewed_assistant_follows_opened_tabs(&mcp_app));
+    assert!(!assistant_follows_opened_tabs(&mcp_app, Some(mcp_owner)));
+
+    let closed = bridge::close(&mut mcp_app, crate::control_params::AssistantClose::default()).unwrap();
+    assert_eq!(closed["closed"], true, "{closed}");
+    assert_eq!(dedicated_count(&mcp_app), 0);
+    assert_eq!(mcp_app.docs.follow_opened_tabs_override, None);
+    assert!(mcp_app.preferences.agent_follow_opened_tabs);
+    assert!(viewed_assistant_follows_opened_tabs(&mcp_app));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn multi_assistant_follow_is_exclusive_across_dedicated_and_main_and_resets_on_close() {
+    use crate::documents::FollowOpenedTabsOwner;
+
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-dedie-follow-excl-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let p1a_path = dir.join("p1a.solidcraft");
+    let p1b_path = dir.join("p1b.solidcraft");
+    let p2_path = dir.join("p2.solidcraft");
+    let mp_path = dir.join("mp.solidcraft");
+    save_box_design(&p1a_path, 10.0);
+    save_box_design(&p1b_path, 20.0);
+    save_box_design(&p2_path, 30.0);
+    save_box_design(&mp_path, 40.0);
+
+    let (mut app, _main_script, ctx) = app_with_script();
+    app.home.open = false;
+    app.preferences.agent_shared_session = true;
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.session.doc_mut().name = "MainTab".into();
+    let main_tab = app.docs.active_tab();
+    let (main_tx, main_rx) = channel();
+    app.agent_chat.tools_rx = Some(main_rx);
+
+    let mut p1a = solidcraft_engine::Session::default();
+    p1a.execute("doc.open", &json!({"path": p1a_path})).unwrap();
+    let p1a_id = p1a.document_id.clone();
+    crate::documents::open_tab_behind(&mut app, p1a).unwrap();
+    let p1a_tab = app.docs.slot(1).unwrap().tab;
+
+    let mut p2 = solidcraft_engine::Session::default();
+    p2.execute("doc.open", &json!({"path": p2_path})).unwrap();
+    let p2_id = p2.document_id.clone();
+    crate::documents::open_tab_behind(&mut app, p2).unwrap();
+    let p2_tab = app.docs.slot(1).unwrap().tab;
+
+    let mut mp = solidcraft_engine::Session::default();
+    mp.execute("doc.open", &json!({"path": mp_path})).unwrap();
+    let mp_id = mp.document_id.clone();
+    crate::documents::open_tab_behind(&mut app, mp).unwrap();
+
+    // Open Dedicated #1 on Asm1 (links p1a and p1b).
+    let mut asm1 = solidcraft_engine::Session::default();
+    asm1.doc_mut().name = "Asm1".into();
+    asm1.execute("component.insert_design", &json!({"path": p1a_path})).unwrap();
+    asm1.execute("component.insert_design", &json!({"path": p1b_path})).unwrap();
+    crate::documents::open_tab(&mut app, asm1).unwrap();
+    let owner1 = app.docs.active_tab();
+    open_dedicated_chat(&mut app, None);
+    let ded1_script = Script::default();
+    app.agent_chat.backend = Some(Box::new(ded1_script.clone()));
+    app.agent_chat.state = Some(State::Ready);
+    let (ded1_tx, ded1_rx) = channel();
+    app.agent_chat.tools_rx = Some(ded1_rx);
+    send(&mut app, &ctx, "ded1 work".into());
+
+    // Open Dedicated #2 on Asm2 (links p2).
+    let mut asm2 = solidcraft_engine::Session::default();
+    asm2.doc_mut().name = "Asm2".into();
+    asm2.execute("component.insert_design", &json!({"path": p2_path})).unwrap();
+    crate::documents::open_tab(&mut app, asm2).unwrap();
+    let owner2 = app.docs.active_tab();
+    open_dedicated_chat(&mut app, None);
+    let ded2_script = Script::default();
+    app.agent_chat.backend = Some(Box::new(ded2_script.clone()));
+    app.agent_chat.state = Some(State::Ready);
+    let (ded2_tx, ded2_rx) = channel();
+    app.agent_chat.tools_rx = Some(ded2_rx);
+    send(&mut app, &ctx, "ded2 work".into());
+
+    assert!(app.preferences.agent_follow_opened_tabs, "saved preference stays true");
+    assert_eq!(app.docs.follow_opened_tabs_override, Some(FollowOpenedTabsOwner::None));
+
+    // (b) Enable follow ONLY on Dedicated #1.
+    let owner1_idx = app.docs.tab_index(owner1).unwrap();
+    crate::documents::switch(&mut app, owner1_idx);
+    set_viewed_follow_opened_tabs(&mut app, true);
+    assert!(assistant_follows_opened_tabs(&app, Some(owner1)));
+    assert!(!assistant_follows_opened_tabs(&app, Some(owner2)));
+    assert!(!assistant_follows_opened_tabs(&app, None));
+
+    let main_idx = app.docs.tab_index(main_tab).unwrap();
+    crate::documents::switch(&mut app, main_idx);
+    send(&mut app, &ctx, "main work".into());
+
+    // Main stays behind on document.activate.
+    let main_act = pump_and_drain_reply(
+        &mut app,
+        &ctx,
+        &ask(&main_tx, "engine.execute", json!({"command": "document.activate", "params": {"document_id": mp_id}})),
+    );
+    assert_eq!(main_act["ok"], true, "{main_act}");
+    assert_eq!(main_act["result"]["background"], true, "{main_act}");
+    assert_eq!(app.docs.current_tab(), main_tab, "Main must not steal active tab");
+
+    // Dedicated #2 stays behind on document.activate, doc.open (file_load::reuse_open), and
+    // direct reuse_path_read_only.
+    let ded2_act = pump_and_drain_reply(
+        &mut app,
+        &ctx,
+        &ask(&ded2_tx, "engine.execute", json!({"command": "document.activate", "params": {"document_id": p2_id}, "allow_paths": [&dir]})),
+    );
+    assert_eq!(ded2_act["ok"], true, "{ded2_act}");
+    assert_eq!(ded2_act["result"]["background"], true, "{ded2_act}");
+    assert_eq!(app.docs.current_tab(), main_tab, "Dedicated #2 must not steal active tab on activate");
+    assert_eq!(dedicated_working_tab(&app, owner2), Some(p2_tab));
+
+    let tabs_before_reuse = app.docs.count();
+    let ded2_reuse = pump_and_drain_reply(
+        &mut app,
+        &ctx,
+        &ask(&ded2_tx, "engine.execute", json!({"command": "doc.open", "params": {"path": p2_path}, "allow_paths": [&dir]})),
+    );
+    assert_eq!(ded2_reuse["ok"], true, "{ded2_reuse}");
+    assert_eq!(app.docs.current_tab(), main_tab, "Dedicated #2 must not steal active tab on reuse doc.open");
+    assert_eq!(app.docs.count(), tabs_before_reuse, "reuse doc.open must not open a duplicate tab");
+    assert_eq!(dedicated_working_tab(&app, owner2), Some(p2_tab));
+
+    set_dedicated_working_tab(&mut app, owner2, owner2);
+    let ded2_turn = dedicated_chat_for_owner(&app, owner2).unwrap().active_turn();
+    let p2_str = p2_path.to_string_lossy();
+    let reused = solidcraft_engine::io::vfs::scoped(Some(solidcraft_engine::io::vfs::PathScope::new([dir.clone()])), || {
+        with_tool_request(&mut app, ded2_turn.as_ref(), |app| crate::documents::reuse_path_read_only(app, &p2_str, false))
+    })
+    .unwrap();
+    assert!(reused, "reuse_path_read_only must reuse the already-open tab");
+    assert_eq!(app.docs.current_tab(), main_tab, "Dedicated #2 must stay behind in reuse_path_read_only");
+    assert_eq!(app.docs.count(), tabs_before_reuse);
+    assert_eq!(dedicated_working_tab(&app, owner2), Some(p2_tab));
+
+    // Dedicated #1 follows document.activate, reuse doc.open, and fresh doc.open.
+    let ded1_act = pump_and_drain_reply(
+        &mut app,
+        &ctx,
+        &ask(&ded1_tx, "engine.execute", json!({"command": "document.activate", "params": {"document_id": p1a_id}, "allow_paths": [&dir]})),
+    );
+    assert_eq!(ded1_act["ok"], true, "{ded1_act}");
+    assert_eq!(app.docs.current_tab(), p1a_tab, "Dedicated #1 must follow document.activate");
+    assert_eq!(dedicated_working_tab(&app, owner1), Some(p1a_tab));
+
+    let main_idx = app.docs.tab_index(main_tab).unwrap();
+    crate::documents::switch(&mut app, main_idx);
+    let ded1_reuse = pump_and_drain_reply(
+        &mut app,
+        &ctx,
+        &ask(&ded1_tx, "engine.execute", json!({"command": "doc.open", "params": {"path": p1a_path}, "allow_paths": [&dir]})),
+    );
+    assert_eq!(ded1_reuse["ok"], true, "{ded1_reuse}");
+    assert_eq!(app.docs.current_tab(), p1a_tab, "Dedicated #1 must follow reuse doc.open");
+    assert_eq!(dedicated_working_tab(&app, owner1), Some(p1a_tab));
+
+    let main_idx = app.docs.tab_index(main_tab).unwrap();
+    crate::documents::switch(&mut app, main_idx);
+    let ded1_open = pump_and_drain_reply(
+        &mut app,
+        &ctx,
+        &ask(&ded1_tx, "engine.execute", json!({"command": "doc.open", "params": {"path": p1b_path}, "allow_paths": [&dir]})),
+    );
+    assert_eq!(ded1_open["ok"], true, "{ded1_open}");
+    let p1b_str = p1b_path.to_string_lossy();
+    assert!(
+        app.session.path.as_deref().is_some_and(|p| crate::documents::same_path(p, &p1b_str)),
+        "Dedicated #1 must follow fresh doc.open to p1b, got {:?}",
+        app.session.path
+    );
+    assert_eq!(dedicated_working_tab(&app, owner1), Some(app.docs.current_tab()));
+
+    // (c) Enabling follow on Dedicated #2 or Main exclusively disables the previous owner.
+    let owner2_idx = app.docs.tab_index(owner2).unwrap();
+    crate::documents::switch(&mut app, owner2_idx);
+    set_viewed_follow_opened_tabs(&mut app, true);
+    assert!(!assistant_follows_opened_tabs(&app, Some(owner1)));
+    assert!(assistant_follows_opened_tabs(&app, Some(owner2)));
+    assert!(!assistant_follows_opened_tabs(&app, None));
+
+    let main_idx = app.docs.tab_index(main_tab).unwrap();
+    crate::documents::switch(&mut app, main_idx);
+    set_viewed_follow_opened_tabs(&mut app, true);
+    assert!(!assistant_follows_opened_tabs(&app, Some(owner1)));
+    assert!(!assistant_follows_opened_tabs(&app, Some(owner2)));
+    assert!(assistant_follows_opened_tabs(&app, None));
+
+    // (d) Toggling OFF disables follow for every assistant.
+    toggle_viewed_follow_opened_tabs(&mut app);
+    assert_eq!(app.docs.follow_opened_tabs_override, Some(FollowOpenedTabsOwner::None));
+    assert!(!assistant_follows_opened_tabs(&app, Some(owner1)));
+    assert!(!assistant_follows_opened_tabs(&app, Some(owner2)));
+    assert!(!assistant_follows_opened_tabs(&app, None));
+
+    // (e) Closing a followed dedicated assistant/tab resets to `None` while another dedicated remains,
+    // and closing the last dedicated restores `preferences.agent_follow_opened_tabs`.
+    ended(&ded1_script, "");
+    ended(&ded2_script, "");
+    poll(&mut app, &ctx);
+
+    let owner1_idx = app.docs.tab_index(owner1).unwrap();
+    crate::documents::switch(&mut app, owner1_idx);
+    set_viewed_follow_opened_tabs(&mut app, true);
+    assert_eq!(app.docs.follow_opened_tabs_override, Some(FollowOpenedTabsOwner::Dedicated(owner1)));
+    close_dedicated_chat(&mut app);
+    assert_eq!(dedicated_count(&app), 1);
+    assert_eq!(app.docs.follow_opened_tabs_override, Some(FollowOpenedTabsOwner::None));
+
+    open_dedicated_chat(&mut app, None);
+    set_viewed_follow_opened_tabs(&mut app, true);
+    assert_eq!(app.docs.follow_opened_tabs_override, Some(FollowOpenedTabsOwner::Dedicated(owner1)));
+    let main_idx = app.docs.tab_index(main_tab).unwrap();
+    crate::documents::switch(&mut app, main_idx);
+    crate::documents::close_background_dedicated_chat(&mut app, owner1);
+    assert_eq!(dedicated_count(&app), 1);
+    assert_eq!(app.docs.follow_opened_tabs_override, Some(FollowOpenedTabsOwner::None));
+
+    let owner1_idx = app.docs.tab_index(owner1).unwrap();
+    crate::documents::switch(&mut app, owner1_idx);
+    open_dedicated_chat(&mut app, None);
+    set_viewed_follow_opened_tabs(&mut app, true);
+    let main_idx = app.docs.tab_index(main_tab).unwrap();
+    crate::documents::switch(&mut app, main_idx);
+    crate::documents::close_clean_tab(&mut app, owner1, &json!({"discard": true}), None).unwrap();
+    assert_eq!(dedicated_count(&app), 1);
+    assert_eq!(app.docs.follow_opened_tabs_override, Some(FollowOpenedTabsOwner::None));
+
+    let owner2_idx = app.docs.tab_index(owner2).unwrap();
+    crate::documents::switch(&mut app, owner2_idx);
+    set_viewed_follow_opened_tabs(&mut app, true);
+    crate::documents::close(&mut app, app.docs.active, true);
+    assert_eq!(dedicated_count(&app), 0);
+    assert_eq!(app.docs.follow_opened_tabs_override, None);
+    assert!(app.preferences.agent_follow_opened_tabs);
+    assert!(viewed_assistant_follows_opened_tabs(&app));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

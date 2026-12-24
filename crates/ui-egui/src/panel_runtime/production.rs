@@ -332,11 +332,8 @@ impl Product {
                 .map(|action| {
                     let follow_action = action.id.0 == "follow-opened-tabs";
                     let dedicated_action = action.id.0 == "dedicated-assistant";
-                    let label_key = if follow_action && !app.preferences.agent_follow_opened_tabs {
-                        "ui.agent_follow_opened_tabs_off_tip"
-                    } else {
-                        action.label_key.as_str()
-                    };
+                    let follow_on = follow_action && crate::agent_chat::viewed_assistant_follows_opened_tabs(app);
+                    let label_key = if follow_action && !follow_on { "ui.agent_follow_opened_tabs_off_tip" } else { action.label_key.as_str() };
                     #[cfg(not(target_arch = "wasm32"))]
                     let enabled = action.id.0 != "export-chat" || app.agent_chat.can_export_conversation();
                     #[cfg(target_arch = "wasm32")]
@@ -352,7 +349,7 @@ impl Product {
                         enabled,
                         disabled_reason: (!enabled).then(|| tr!("ui.agent_chat_export_empty").into()),
                         pressed: if follow_action {
-                            Some(app.preferences.agent_follow_opened_tabs)
+                            Some(follow_on)
                         } else if dedicated_action {
                             Some(app.docs.active_dedicated_chat)
                         } else {
@@ -769,7 +766,7 @@ pub(crate) fn drain_production_actions_with_ctx(app: &mut crate::SolveApp, ctx: 
             }
             Product::Assistant => match action.action.0.as_str() {
                 "follow-opened-tabs" => {
-                    app.preferences.agent_follow_opened_tabs = !app.preferences.agent_follow_opened_tabs;
+                    crate::agent_chat::toggle_viewed_follow_opened_tabs(app);
                 }
                 "dedicated-assistant" => {
                     if app.docs.active_dedicated_chat {

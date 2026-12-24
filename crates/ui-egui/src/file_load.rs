@@ -1227,7 +1227,7 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> Option<Result<(), String
     if request.kind != Kind::Open || request.plugin_import {
         return None;
     }
-    if request.dedicated_background {
+    if request.dedicated_background && !crate::agent_chat::turn_follows_opened_tabs(app, request.chat_turn.as_ref()) {
         let reused: std::result::Result<Option<usize>, String> = solidcraft_engine::io::vfs::scoped(request.scope.clone(), || {
             solidcraft_engine::io::vfs::check(&request.path).map_err(|e| e.to_string())?;
             let only_auto_verify =
@@ -1429,9 +1429,10 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
     let new_tab =
         id == "doc.open" && matches!(options.get("new_tab"), Some(serde_json::Value::Bool(_))) && options.remove("new_tab") == Some(json!(true));
     let dedicated_owner = crate::agent_chat::dedicated_owner_tab_for_turn(app, req.chat_turn.as_ref());
-    let dedicated_background = kind == Kind::Open && dedicated_owner.is_some();
+    let follow = crate::agent_chat::assistant_follows_opened_tabs(app, dedicated_owner);
+    let dedicated_background = kind == Kind::Open && dedicated_owner.is_some() && !follow;
     let opens_own_tab = kind == Kind::Open && (new_tab || new_tab_at.is_some());
-    let background_open = kind == Kind::Open && req.chat_turn.is_some() && !app.preferences.agent_follow_opened_tabs;
+    let background_open = kind == Kind::Open && req.chat_turn.is_some() && !follow;
     let tab = (req.chat_turn.is_some() && !app.preferences.agent_shared_session && !opens_own_tab && !dedicated_background && !background_open)
         .then(|| app.docs.active_tab());
     let confined_active_design = !opens_own_tab && crate::control::confined_request_scope(&app.session, &req).is_some();
@@ -2774,10 +2775,9 @@ fn landing(app: &SolveApp, r: &Running) -> Land {
     {
         return Land::Now;
     }
-    let agent_background_open = r.request.kind == Kind::Open
-        && r.request.chat_turn.is_some()
-        && !app.preferences.agent_follow_opened_tabs
-        && !app.edit_in_place.pending_matches(&r.request.path);
+    let agent_follows = crate::agent_chat::turn_follows_opened_tabs(app, r.request.chat_turn.as_ref());
+    let agent_background_open =
+        r.request.kind == Kind::Open && r.request.chat_turn.is_some() && !agent_follows && !app.edit_in_place.pending_matches(&r.request.path);
     if agent_background_open {
         return if app.docs.save_prompt_busy() { Land::Wait } else { Land::Behind };
     }
@@ -2804,7 +2804,7 @@ fn landing(app: &SolveApp, r: &Running) -> Land {
         return if tab != app.docs.current_tab() || quiet(app, r) { Land::Now } else { Land::Wait };
     }
     match r.request.kind {
-        Kind::Open if r.request.dedicated_background => {
+        Kind::Open if r.request.dedicated_background && !agent_follows => {
             if r.request.reply.is_some() {
                 Land::Behind
             } else {
@@ -2869,7 +2869,7 @@ fn behind(app: &mut SolveApp, mut running: Running) {
     };
     app.docs.opening_scope = None;
     let rebind_agent_tab = request.kind == Kind::Open
-        && !app.preferences.agent_follow_opened_tabs
+        && !crate::agent_chat::turn_follows_opened_tabs(app, request.chat_turn.as_ref())
         && !app.edit_in_place.pending_matches(&request.path)
         && request.chat_turn.is_some();
     let opened_turn = request.chat_turn.clone();

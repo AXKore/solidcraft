@@ -2869,7 +2869,7 @@ impl SolveApp {
                 "view.review" => review_pins::set_open(self, v.get("visible").and_then(Value::as_bool)),
                 "view.next_tab" | "view.previous_tab" => {
                     let from_assistant = agent_chat::active_tool_caller_following(self) || agent_chat::dispatching_turn(self).is_some();
-                    if from_assistant && !self.preferences.agent_follow_opened_tabs {
+                    if from_assistant && !agent_chat::turn_follows_opened_tabs(self, agent_chat::dispatching_turn(self).as_ref()) {
                         documents::cycle_background(self, id == "view.next_tab");
                     } else {
                         documents::cycle(self, id == "view.next_tab");

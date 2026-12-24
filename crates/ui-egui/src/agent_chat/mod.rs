@@ -2736,6 +2736,99 @@ pub(crate) fn dedicated_count(app: &SolveApp) -> usize {
     usize::from(app.docs.active_dedicated_chat) + app.docs.background_slots().filter(|slot| slot.dedicated_chat).count()
 }
 
+fn tab_has_dedicated_assistant(app: &SolveApp, tab_id: u64) -> bool {
+    if tab_id == app.docs.current_tab() {
+        app.docs.active_dedicated_chat
+    } else {
+        app.docs.slot_for_tab(tab_id).is_some_and(|slot| slot.dedicated_chat)
+    }
+}
+
+/// Whether exclusive per-assistant follow-opened-tabs mode is active (shared-session mode with at
+/// least one open dedicated assistant).
+pub(crate) fn multi_assistant_follow_active(app: &SolveApp) -> bool {
+    app.preferences.agent_shared_session && dedicated_count(app) > 0
+}
+
+/// Disable follow-opened-tabs for every assistant on entering multi-assistant mode without
+/// overwriting `preferences.agent_follow_opened_tabs`. Opening subsequent dedicated assistants
+/// preserves any explicit choice already made.
+pub(crate) fn enter_multi_assistant_follow_mode(app: &mut SolveApp) {
+    if app.preferences.agent_shared_session && app.docs.follow_opened_tabs_override.is_none() {
+        app.docs.follow_opened_tabs_override = Some(crate::documents::FollowOpenedTabsOwner::None);
+    }
+}
+
+/// Keep `follow_opened_tabs_override` consistent when a dedicated assistant or tab closes, or when
+/// shared-session mode turns off.
+pub(crate) fn reconcile_follow_opened_tabs(app: &mut SolveApp) {
+    if !app.preferences.agent_shared_session || dedicated_count(app) == 0 {
+        app.docs.follow_opened_tabs_override = None;
+    } else if let Some(crate::documents::FollowOpenedTabsOwner::Dedicated(owner_tab)) = app.docs.follow_opened_tabs_override
+        && !tab_has_dedicated_assistant(app, owner_tab)
+    {
+        app.docs.follow_opened_tabs_override = Some(crate::documents::FollowOpenedTabsOwner::None);
+    }
+}
+
+/// Which assistant conversation the header follow-opened-tabs toggle currently targets.
+pub(crate) fn viewed_follow_owner(app: &SolveApp) -> crate::documents::FollowOpenedTabsOwner {
+    if app.docs.active_dedicated_chat && app.docs.viewing_dedicated {
+        crate::documents::FollowOpenedTabsOwner::Dedicated(app.docs.current_tab())
+    } else {
+        crate::documents::FollowOpenedTabsOwner::Main
+    }
+}
+
+/// Whether the currently viewed assistant conversation follows opened/activated tabs.
+pub(crate) fn viewed_assistant_follows_opened_tabs(app: &SolveApp) -> bool {
+    if multi_assistant_follow_active(app) {
+        app.docs.follow_opened_tabs_override == Some(viewed_follow_owner(app))
+    } else {
+        app.preferences.agent_follow_opened_tabs
+    }
+}
+
+/// Whether `dedicated_owner` (`Some(owner_tab)` for a dedicated assistant, `None` for Main)
+/// follows opened/activated tabs.
+pub(crate) fn assistant_follows_opened_tabs(app: &SolveApp, dedicated_owner: Option<u64>) -> bool {
+    if multi_assistant_follow_active(app) {
+        let wanted = match dedicated_owner {
+            Some(tab) => crate::documents::FollowOpenedTabsOwner::Dedicated(tab),
+            None => crate::documents::FollowOpenedTabsOwner::Main,
+        };
+        app.docs.follow_opened_tabs_override == Some(wanted)
+    } else {
+        app.preferences.agent_follow_opened_tabs
+    }
+}
+
+/// Whether `turn` (or the currently dispatching synchronous tool caller) follows opened/activated
+/// tabs.
+pub(crate) fn turn_follows_opened_tabs(app: &SolveApp, turn: Option<&Arc<std::sync::atomic::AtomicBool>>) -> bool {
+    let dedicated_owner = match turn {
+        Some(turn) => dedicated_owner_tab_for_turn(app, Some(turn)),
+        None => active_tool_caller_dedicated_owner(app),
+    };
+    assistant_follows_opened_tabs(app, dedicated_owner)
+}
+
+/// Set follow-opened-tabs for the currently viewed assistant (exclusively in multi-assistant mode,
+/// or updating `preferences.agent_follow_opened_tabs` otherwise).
+pub(crate) fn set_viewed_follow_opened_tabs(app: &mut SolveApp, follow: bool) {
+    if multi_assistant_follow_active(app) {
+        app.docs.follow_opened_tabs_override = Some(if follow { viewed_follow_owner(app) } else { crate::documents::FollowOpenedTabsOwner::None });
+    } else {
+        app.preferences.agent_follow_opened_tabs = follow;
+        app.docs.follow_opened_tabs_override = None;
+    }
+}
+
+/// Toggle follow-opened-tabs for the currently viewed assistant.
+pub(crate) fn toggle_viewed_follow_opened_tabs(app: &mut SolveApp) {
+    set_viewed_follow_opened_tabs(app, !viewed_assistant_follows_opened_tabs(app));
+}
+
 /// Saved file paths of all currently open tabs that own a dedicated assistant plus their
 /// recursive linked assembly descendants (#25499).
 pub(crate) fn dedicated_locked_paths(app: &SolveApp) -> Vec<String> {
@@ -3146,6 +3239,7 @@ pub(crate) fn open_dedicated_behind(app: &mut SolveApp, tab: u64, agent: Option<
     let mut dedicated = AgentChat::default();
     dedicated.dedicated = true;
     dedicated.agent_id = agent.or_else(|| main_chat(app).agent_id.clone());
+    let mut opened = false;
     if tab == app.docs.current_tab() {
         if let Some(mut parked) = app.docs.take_parked_agent_chat() {
             parked.disconnect_document(&mut app.session, false);
@@ -3155,11 +3249,16 @@ pub(crate) fn open_dedicated_behind(app: &mut SolveApp, tab: u64, agent: Option<
         app.docs.active_tab_dedicated_chat = Some(Box::new(dedicated));
         app.docs.active_dedicated_chat = true;
         app.docs.viewing_dedicated = false;
+        opened = true;
     } else if let Some(slot) = app.docs.slot_for_tab_mut(tab) {
         continue_in_document_on(&mut dedicated, &slot.session);
         let mut parked = std::mem::replace(&mut slot.agent_chat, dedicated);
         parked.disconnect_document(&mut slot.session, false);
         slot.dedicated_chat = true;
+        opened = true;
+    }
+    if opened {
+        enter_multi_assistant_follow_mode(app);
     }
     Ok(())
 }
@@ -3169,7 +3268,8 @@ pub(crate) fn open_dedicated_chat(app: &mut SolveApp, ctx: Option<&egui::Context
     if !app.preferences.agent_shared_session || app.docs.active_dedicated_chat || !shown(app) {
         return;
     }
-    match dedicated_conflict(app, app.docs.current_tab()) {
+    let owner_tab = app.docs.active_tab();
+    match dedicated_conflict(app, owner_tab) {
         Some(DedicatedConflict::Inside(owner)) => {
             app.set_status(
                 format!(
@@ -3204,6 +3304,7 @@ pub(crate) fn open_dedicated_chat(app: &mut SolveApp, ctx: Option<&egui::Context
     app.docs.active_tab_dedicated_chat = None;
     app.docs.active_dedicated_chat = true;
     app.docs.viewing_dedicated = true;
+    enter_multi_assistant_follow_mode(app);
     continue_in_document(app);
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(ctx) = ctx
@@ -3288,6 +3389,7 @@ pub(crate) fn close_dedicated_chat(app: &mut SolveApp) {
     app.agent_chat.opened_tabs.clear();
     app.docs.active_dedicated_chat = false;
     app.docs.viewing_dedicated = false;
+    reconcile_follow_opened_tabs(app);
 }
 
 /// Whether Main is currently busy on another tab (`Some((index, localized_name))`), regardless of
@@ -6666,10 +6768,11 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
             let lock_ctx = shared
                 .then(|| app.docs.slot(slot_idx).map(|s| LockContext::from_app(app, owner_tab, &s.session, is_dedicated.then_some(owner_tab))))
                 .flatten();
+            let non_ded_follow = assistant_follows_opened_tabs(app, None);
             let SolveApp { docs, preferences, policy, agent_chat, control_held, chat_jobs, .. } = app;
             let Some(slot) = docs.slot_mut(slot_idx) else { continue };
             let target_tab = is_dedicated.then_some(owner_tab);
-            let fg_held = (is_dedicated || !preferences.agent_follow_opened_tabs).then_some(control_held);
+            let fg_held = (is_dedicated || !non_ded_follow).then_some(control_held);
             take_loaded_on(&mut slot.agent_chat, ctx);
             release_idle |= poll_background_events(
                 &mut slot.agent_chat,

@@ -395,12 +395,25 @@ pub struct Documents {
     /// (`agent_chat::with_tool_request`), so foreground command guards see whether Main or a
     /// specific Dedicated owner tab is following.
     pub(crate) active_tool_caller: ActiveToolCaller,
+    /// Exclusive per-assistant follow-opened-tabs override while `agent_shared_session` is on and
+    /// at least one dedicated assistant is open (`None` defers to
+    /// `preferences.agent_follow_opened_tabs`).
+    pub(crate) follow_opened_tabs_override: Option<FollowOpenedTabsOwner>,
     /// The last design closed: its picture on the GPU is let go of at the end of the frame
     /// ([`SolveApp::retain_view_pictures`]).
     pub(crate) last_closed: bool,
     /// Recently active tab ids, oldest first and current last, so `document.close` returns to
     /// the previously active tab instead of jumping to a neighbour.
     recent_tabs: Vec<u64>,
+}
+
+/// Which assistant conversation currently follows opened/activated tabs when
+/// `agent_shared_session` is enabled and at least one dedicated assistant is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FollowOpenedTabsOwner {
+    None,
+    Main,
+    Dedicated(u64),
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -2968,7 +2981,7 @@ pub(crate) fn reuse_path_read_only(app: &mut SolveApp, path: &str, read_only: bo
         if index != app.docs.active && !crate::agent_chat::tab_index_in_dedicated_subtree(app, owner_tab, index) {
             return Err(crate::agent_chat::dedicated_confinement_refusal("doc.open"));
         }
-        if !app.preferences.agent_follow_opened_tabs
+        if !crate::agent_chat::assistant_follows_opened_tabs(app, Some(owner_tab))
             && !app.edit_in_place.pending_matches(path)
             && (index != app.docs.active || target_tab != Some(origin_tab))
         {
@@ -2987,7 +3000,7 @@ pub(crate) fn reuse_path_read_only(app: &mut SolveApp, path: &str, read_only: bo
             return Err(ALREADY_OPEN_IN_OTHER_TAB_ERR.into());
         }
         if from_assistant
-            && !app.preferences.agent_follow_opened_tabs
+            && !crate::agent_chat::assistant_follows_opened_tabs(app, None)
             && !app.edit_in_place.pending_matches(path)
             && (index != app.docs.active || target_tab != Some(origin_tab))
         {
@@ -3011,7 +3024,17 @@ pub(crate) fn reuse_path_read_only(app: &mut SolveApp, path: &str, read_only: bo
     if read_only {
         set_tab_read_only(app, index);
     }
+    let followed_dedicated = from_assistant
+        .then(|| crate::agent_chat::active_tool_caller_dedicated_owner(app))
+        .flatten()
+        .filter(|&owner_tab| crate::agent_chat::assistant_follows_opened_tabs(app, Some(owner_tab)));
     switch(app, index);
+    if app.docs.active == index
+        && let Some(owner_tab) = followed_dedicated
+        && let Some(tab_id) = target_tab
+    {
+        crate::agent_chat::set_dedicated_working_tab(app, owner_tab, tab_id);
+    }
     Ok(true)
 }
 
@@ -3293,7 +3316,11 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
     }
     let tool_turn = crate::agent_chat::dispatching_turn(app);
     let from_assistant = tool_turn.is_some() || app.agent_chat.following_document;
-    if from_assistant && !app.preferences.agent_follow_opened_tabs {
+    let dedicated_owner = match tool_turn.as_ref() {
+        Some(turn) => crate::agent_chat::dedicated_owner_tab_for_turn(app, Some(turn)),
+        None => crate::agent_chat::active_tool_caller_dedicated_owner(app),
+    };
+    if from_assistant && !crate::agent_chat::assistant_follows_opened_tabs(app, dedicated_owner) {
         open_tab_behind(app, Session::default())?;
         let at = app.docs.active + 1;
         let result = {
@@ -3315,7 +3342,12 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
         };
         return match result {
             Ok((tab_id, reply)) => {
-                if let Some(turn) = tool_turn.as_ref() {
+                if dedicated_owner.is_some()
+                    && let Some(turn) = tool_turn.as_ref()
+                {
+                    crate::agent_chat::record_dedicated_opened_tab(app, turn, tab_id);
+                    crate::agent_chat::retarget_dedicated_turn(app, Some(turn), tab_id);
+                } else if let Some(turn) = tool_turn.as_ref() {
                     crate::agent_chat::rebind_turn_to_background_tab_for(app, turn, tab_id);
                 } else {
                     crate::agent_chat::rebind_turn_to_background_tab(app, tab_id);
@@ -3334,6 +3366,15 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
     let at = app.docs.active;
     match app.run(id, params) {
         Ok(mut reply) => {
+            if let Some(owner_tab) = dedicated_owner
+                && app.docs.active == at
+            {
+                let new_tab_id = app.docs.active_tab();
+                if let Some(turn) = tool_turn.as_ref() {
+                    crate::agent_chat::record_dedicated_opened_tab(app, turn, new_tab_id);
+                }
+                crate::agent_chat::set_dedicated_working_tab(app, owner_tab, new_tab_id);
+            }
             if id == "file.new"
                 && let Some(reply) = reply.as_object_mut()
             {
@@ -3439,8 +3480,9 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
         if !crate::agent_chat::tab_index_in_dedicated_subtree(app, owner_tab, at) {
             return Err(crate::agent_chat::dedicated_confinement_refusal("document.activate"));
         }
+        let follow = crate::agent_chat::assistant_follows_opened_tabs(app, Some(owner_tab));
         let working_tab = crate::agent_chat::dedicated_working_tab(app, owner_tab).unwrap_or(owner_tab);
-        if working_tab != app.docs.current_tab() {
+        if working_tab != app.docs.current_tab() && !follow {
             let Some(target_tab_id) = target_tab else {
                 return Err("document.activate: the design could not be shown".into());
             };
@@ -3458,7 +3500,10 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
             }));
         }
     }
-    if from_assistant && !app.preferences.agent_follow_opened_tabs && at != app.docs.active {
+    if from_assistant
+        && !crate::agent_chat::assistant_follows_opened_tabs(app, crate::agent_chat::active_tool_caller_dedicated_owner(app))
+        && at != app.docs.active
+    {
         let Some(tab_id) = target_tab else {
             return Err("document.activate: the design could not be activated".into());
         };
@@ -3490,6 +3535,17 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
         if app.docs.active != at {
             return Err("document.activate: the design could not be shown".into());
         }
+        if from_assistant
+            && let Some(owner_tab) = crate::agent_chat::active_tool_caller_dedicated_owner(app)
+            && let Some(target_tab_id) = target_tab
+        {
+            crate::agent_chat::set_dedicated_working_tab(app, owner_tab, target_tab_id);
+        }
+    } else if from_assistant
+        && let Some(owner_tab) = crate::agent_chat::active_tool_caller_dedicated_owner(app)
+        && let Some(target_tab_id) = target_tab
+    {
+        crate::agent_chat::set_dedicated_working_tab(app, owner_tab, target_tab_id);
     } else if app.preferences.agent_shared_session
         && (crate::agent_chat::is_main_following_document(app)
             || (from_assistant && crate::agent_chat::active_tool_caller_dedicated_owner(app).is_none()))
@@ -4057,6 +4113,7 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
     if app.docs.active > i {
         app.docs.active -= 1;
     }
+    crate::agent_chat::reconcile_follow_opened_tabs(app);
     release_panels(app, closing_id.as_deref());
     // The rest of the tab is gone; only the design is left, as memory.
     if let Some(session) = closed {
@@ -4276,6 +4333,7 @@ pub(crate) fn close_all_dedicated_chats(app: &mut SolveApp) {
     for owner_tab in dedicated_tabs {
         close_background_dedicated_chat(app, owner_tab);
     }
+    crate::agent_chat::reconcile_follow_opened_tabs(app);
 }
 
 /// Disconnect and clear the dedicated assistant of the tab numbered `owner_tab`, behind the one
@@ -4303,6 +4361,7 @@ pub(crate) fn close_background_dedicated_chat(app: &mut SolveApp, owner_tab: u64
     } else if let Some(owner_slot) = app.docs.slot_for_tab_mut(owner_tab) {
         chat.disconnect_document(&mut owner_slot.session, false);
     }
+    crate::agent_chat::reconcile_follow_opened_tabs(app);
 }
 
 /// Apply the committed `agent_shared_session` mode transition for both Preferences OK/Apply and

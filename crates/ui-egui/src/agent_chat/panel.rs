@@ -205,7 +205,7 @@ pub fn run(app: &mut SolveApp, ctx: &egui::Context, action: PanelAction) {
         PanelAction::AddAgent => super::settings::open_add(app),
         PanelAction::SwitchTab(index) => crate::documents::switch(app, index),
         PanelAction::NavigateEntity(entity) => super::entity_links::navigate(app, ctx, &entity),
-        PanelAction::SetFollowOpenedTabs(follow) => app.preferences.agent_follow_opened_tabs = follow,
+        PanelAction::SetFollowOpenedTabs(follow) => super::set_viewed_follow_opened_tabs(app, follow),
         PanelAction::QuoteSelection { text } => super::quote_selection(app, ctx, &text),
         PanelAction::OpenDedicatedChat => super::open_dedicated_chat(app, Some(ctx)),
         PanelAction::SwitchDedicatedView(show_dedicated) => super::switch_chat_view(app, show_dedicated),
@@ -360,7 +360,7 @@ impl PanelView {
             viewing_dedicated: app.docs.viewing_dedicated,
             main_busy_elsewhere: super::main_busy_other_tab(app),
             dedicated_count: super::dedicated_count(app),
-            follow_opened_tabs: app.preferences.agent_follow_opened_tabs,
+            follow_opened_tabs: super::viewed_assistant_follows_opened_tabs(app),
         }
     }
 }
