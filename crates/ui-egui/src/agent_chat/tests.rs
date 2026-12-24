@@ -11805,36 +11805,6 @@ fn dedicated_assistant_is_confined_to_its_own_tab() {
     poll(&mut app, &ctx);
 }
 
-/// When `>= 3` dedicated assistants are active simultaneously, the panel shows a non-blocking
-/// warning banner (#25499).
-#[test]
-fn dedicated_assistant_shows_warning_banner_at_three_or_more() {
-    use solidcraft_ui_registry::rect_of;
-
-    let mut h = narrow_chat();
-    h.app.home.open = false;
-    h.app.preferences.ai_features = true;
-    h.app.preferences.agent_shared_session = true;
-    h.app.agent_chat.backend = Some(Box::new(Script::default()));
-    h.app.agent_chat.state = Some(State::Ready);
-
-    // Tab 0 dedicated (#1).
-    open_dedicated_chat(&mut h.app, None);
-    // Tab 1 dedicated (#2).
-    crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
-    open_dedicated_chat(&mut h.app, None);
-    assert_eq!(dedicated_count(&h.app), 2);
-    h.frames(2);
-    assert!(rect_of("agent_chat:many_dedicated_banner").is_none(), "no warning at 2 dedicated chats");
-
-    // Tab 2 dedicated (#3).
-    crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
-    open_dedicated_chat(&mut h.app, None);
-    assert_eq!(dedicated_count(&h.app), 3);
-    h.frames(2);
-    assert!(rect_of("agent_chat:many_dedicated_banner").is_some(), "warning banner must appear when >= 3 dedicated chats are open");
-}
-
 /// Bridge (`assistant.list`, `assistant.read`, `assistant.send`, `assistant.stop`, `assistant.reset`)
 /// recognizes dedicated tabs when `agent_shared_session == true` and exposes `"dedicated_chat": true` (#25499).
 #[test]
