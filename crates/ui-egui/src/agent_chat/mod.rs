@@ -3129,7 +3129,10 @@ fn dedicated_conflict(app: &SolveApp, tab: u64) -> Option<DedicatedConflict> {
         return Some(DedicatedConflict::Inside(existing.owner_name.clone()));
     }
     let direct_links: Vec<String> = session_design_links(session).into_iter().map(|(_, p)| p).collect();
-    let own_descendants = collect_linked_descendants(session.path.as_deref(), &direct_links, &lock_ctx.open_tabs);
+    let own_descendants = {
+        let mut cache = app.docs.dedicated_lock_cache.borrow_mut();
+        collect_linked_descendants_with_disk_cache(session.path.as_deref(), &direct_links, lock_ctx.open_tabs(), &mut cache.disk_links)
+    };
     subtrees
         .iter()
         .find(|s| s.owner_path.as_deref().is_some_and(|op| own_descendants.iter().any(|dp| crate::documents::same_path(dp, op))))
@@ -5172,22 +5175,17 @@ pub(crate) fn dedicated_shared_write_refusal(part_name: Option<&str>, owners: &[
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct BackgroundLockInfo {
     pub(crate) locked_tabs: HashMap<u64, String>,
     pub(crate) locked_keys: HashMap<std::path::PathBuf, String>,
     pub(crate) shared_keys: HashMap<std::path::PathBuf, Vec<String>>,
 }
 
-pub(crate) fn background_lock_info(app: &SolveApp) -> BackgroundLockInfo {
-    if !app.preferences.agent_shared_session || dedicated_count(app) == 0 {
-        return BackgroundLockInfo::default();
-    }
-    let active_tab = app.docs.current_tab();
-    let ctx = LockContext::from_app(app, active_tab, &app.session, None);
+fn build_background_lock_info(subtrees: &[DedicatedSubtree]) -> BackgroundLockInfo {
     let mut info = BackgroundLockInfo::default();
     let mut owners_by_key: HashMap<std::path::PathBuf, Vec<String>> = HashMap::new();
-    for sub in ctx.subtrees() {
+    for sub in subtrees {
         for &tab in &sub.member_tabs {
             info.locked_tabs.entry(tab).or_insert_with(|| sub.owner_name.clone());
         }
@@ -5202,6 +5200,13 @@ pub(crate) fn background_lock_info(app: &SolveApp) -> BackgroundLockInfo {
         }
     }
     info
+}
+
+pub(crate) fn background_lock_info(app: &SolveApp) -> BackgroundLockInfo {
+    if !app.preferences.agent_shared_session || dedicated_count(app) == 0 {
+        return BackgroundLockInfo::default();
+    }
+    cached_dedicated_snapshot(app).background_lock_info.clone()
 }
 
 pub(crate) fn check_background_slot_lock(info: &BackgroundLockInfo, slot: &crate::documents::DocSlot, from_main: bool) -> Option<String> {
@@ -5312,9 +5317,296 @@ impl PathIdentityCache {
     }
 }
 
-fn collect_linked_descendants(root_path: Option<&str>, direct_links: &[String], open_tabs: &[OpenTabRef]) -> Vec<String> {
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, PartialEq, Eq)]
+struct DiskFileStamp {
+    len: u64,
+    modified: std::time::SystemTime,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+struct CachedDiskLinks {
+    stamp: DiskFileStamp,
+    raw_paths: Arc<[String]>,
+    charged_bytes: u64,
+}
+
+#[derive(Default)]
+struct DedicatedDiskLinkCache {
+    #[cfg(not(target_arch = "wasm32"))]
+    entries: HashMap<std::path::PathBuf, CachedDiskLinks>,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    disk_reads: usize,
+}
+
+impl DedicatedDiskLinkCache {
+    #[cfg(not(target_arch = "wasm32"))]
+    const MAX_ENTRIES: usize = 4096;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read_design_link_paths(
+        &mut self,
+        current: &str,
+        current_key: &std::path::Path,
+        root_path: Option<&str>,
+        scan_left: &mut u64,
+    ) -> Option<Arc<[String]>> {
+        let stamp = std::fs::metadata(current)
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .and_then(|m| Some(DiskFileStamp { len: m.len(), modified: m.modified().ok()? }));
+        if let Some(ref stamp) = stamp
+            && let Some(entry) = self.entries.get(current_key)
+            && entry.stamp == *stamp
+        {
+            let left = scan_left.checked_sub(entry.charged_bytes)?;
+            *scan_left = left;
+            return Some(Arc::clone(&entry.raw_paths));
+        }
+        let before = *scan_left;
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        {
+            self.disk_reads += 1;
+        }
+        match solidcraft_engine::io::read_design_link_paths_file(current, root_path, scan_left) {
+            Ok(Some(raw_paths)) => {
+                let charged_bytes = before.saturating_sub(*scan_left);
+                let raw_paths: Arc<[String]> = Arc::from(raw_paths);
+                if let Some(stamp) = stamp {
+                    if self.entries.len() >= Self::MAX_ENTRIES {
+                        self.entries.clear();
+                    }
+                    self.entries.insert(current_key.to_path_buf(), CachedDiskLinks { stamp, raw_paths: Arc::clone(&raw_paths), charged_bytes });
+                }
+                Some(raw_paths)
+            }
+            Ok(None) => None,
+            Err(_) => {
+                self.entries.remove(current_key);
+                None
+            }
+        }
+    }
+
+    fn invalidate_path(&mut self, path: &str) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.entries.remove(&path_identity_key(path, Some(path)));
+            self.entries.remove(std::path::Path::new(path));
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = path;
+    }
+
+    fn clear(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.entries.clear();
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct TabStructuralKey {
+    tab: u64,
+    has_dedicated: bool,
+    document_id: String,
+    path: Option<String>,
+    doc_name: String,
+    save_as_name: String,
+    raw_links: Vec<(u64, String)>,
+}
+
+impl TabStructuralKey {
+    fn from_session(tab: u64, has_dedicated: bool, session: &solidcraft_engine::Session) -> Self {
+        let raw_links = session
+            .doc
+            .links
+            .iter()
+            .filter(|(_, link)| link.is_design() && !link.path.trim().is_empty())
+            .map(|(comp, link)| (*comp, link.path.clone()))
+            .collect();
+        Self {
+            tab,
+            has_dedicated,
+            document_id: session.document_id.clone(),
+            path: session.path.clone(),
+            doc_name: session.doc.name.clone(),
+            save_as_name: session.save_as_name(),
+            raw_links,
+        }
+    }
+
+    fn matches(&self, tab: u64, has_dedicated: bool, session: &solidcraft_engine::Session) -> bool {
+        self.tab == tab
+            && self.has_dedicated == has_dedicated
+            && self.document_id == session.document_id
+            && self.path == session.path
+            && self.doc_name == session.doc.name
+            && self.save_as_name == session.save_as_name()
+            && self.raw_links.iter().map(|(c, p)| (*c, p.as_str())).eq(session
+                .doc
+                .links
+                .iter()
+                .filter(|(_, link)| link.is_design() && !link.path.trim().is_empty())
+                .map(|(c, link)| (*c, link.path.as_str())))
+    }
+}
+
+struct DedicatedLockSnapshot {
+    names_from_file: bool,
+    scope: Option<solidcraft_engine::io::vfs::PathScope>,
+    network_policy: solidcraft_engine::io::vfs::NetworkPolicy,
+    allowed_hosts: Vec<String>,
+    tabs: Vec<TabStructuralKey>,
+    open_tabs: Vec<OpenTabRef>,
+    subtrees: Vec<DedicatedSubtree>,
+    background_lock_info: BackgroundLockInfo,
+}
+
+impl DedicatedLockSnapshot {
+    fn matches_app(
+        &self,
+        app: &SolveApp,
+        scope: &Option<solidcraft_engine::io::vfs::PathScope>,
+        network_policy: &solidcraft_engine::io::vfs::NetworkPolicy,
+        allowed_hosts: &[String],
+    ) -> bool {
+        if self.names_from_file != app.preferences.names_from_file
+            || self.scope != *scope
+            || self.network_policy != *network_policy
+            || self.allowed_hosts.as_slice() != allowed_hosts
+        {
+            return false;
+        }
+        let mut i = 0usize;
+        for idx in 0..app.docs.count() {
+            if idx == app.docs.active {
+                let Some(key) = self.tabs.get(i) else { return false };
+                if !key.matches(app.docs.current_tab(), app.docs.active_dedicated_chat, &app.session) {
+                    return false;
+                }
+                i += 1;
+            } else if let Some(slot) = app.docs.slot(idx) {
+                let Some(key) = self.tabs.get(i) else { return false };
+                if !key.matches(slot.tab, slot.dedicated_chat, &slot.session) {
+                    return false;
+                }
+                i += 1;
+            }
+        }
+        i == self.tabs.len()
+    }
+}
+
+/// Cached dedicated-assistant linked subtrees, open-tab snapshots, and unopen disk-link metadata
+/// keyed by open-tab structure and file `(len, modified)` stamps (#25499).
+#[derive(Default)]
+pub(crate) struct DedicatedLockCache {
+    snapshot: Option<Arc<DedicatedLockSnapshot>>,
+    disk_links: DedicatedDiskLinkCache,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    rebuilds: usize,
+}
+
+/// Drop cached dedicated-assistant subtrees and disk-link metadata so the next lock check
+/// re-reads unopen linked designs from disk (#25499).
+pub(crate) fn invalidate_dedicated_lock_cache(app: &SolveApp) {
+    let mut cache = app.docs.dedicated_lock_cache.borrow_mut();
+    cache.snapshot = None;
+    cache.disk_links.clear();
+}
+
+/// Drop the cached dedicated-assistant snapshot and any cached disk-link entry for `path`
+/// after `path` is saved or moved (#25499).
+pub(crate) fn invalidate_dedicated_lock_cache_path(app: &SolveApp, path: &str) {
+    let mut cache = app.docs.dedicated_lock_cache.borrow_mut();
+    cache.snapshot = None;
+    cache.disk_links.invalidate_path(path);
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn dedicated_lock_cache_stats(app: &SolveApp) -> (usize, usize) {
+    let cache = app.docs.dedicated_lock_cache.borrow();
+    (cache.rebuilds, cache.disk_links.disk_reads)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn reset_dedicated_lock_cache_stats(app: &SolveApp) {
+    let mut cache = app.docs.dedicated_lock_cache.borrow_mut();
+    cache.rebuilds = 0;
+    cache.disk_links.disk_reads = 0;
+}
+
+fn cached_dedicated_snapshot(app: &SolveApp) -> Arc<DedicatedLockSnapshot> {
+    let scope = solidcraft_engine::io::vfs::current_scope();
+    let network_policy = solidcraft_engine::io::vfs::network_policy();
+    let allowed_hosts = solidcraft_engine::io::vfs::current_allowed_hosts();
+    let mut cache = app.docs.dedicated_lock_cache.borrow_mut();
+    if let Some(existing) = cache.snapshot.as_ref()
+        && existing.matches_app(app, &scope, &network_policy, &allowed_hosts)
+    {
+        return Arc::clone(existing);
+    }
+    let count = app.docs.count();
+    let mut tabs = Vec::with_capacity(count);
+    let mut open_tabs = Vec::with_capacity(count);
+    for idx in 0..count {
+        if idx == app.docs.active {
+            let tab = app.docs.current_tab();
+            let has_dedicated = app.docs.active_dedicated_chat;
+            tabs.push(TabStructuralKey::from_session(tab, has_dedicated, &app.session));
+            open_tabs.push(OpenTabRef {
+                tab,
+                document_id: app.session.document_id.clone(),
+                path: app.session.path.clone(),
+                name: crate::documents::tab_name(app, &app.session),
+                has_dedicated,
+                links: session_design_links(&app.session),
+            });
+        } else if let Some(slot) = app.docs.slot(idx) {
+            tabs.push(TabStructuralKey::from_session(slot.tab, slot.dedicated_chat, &slot.session));
+            open_tabs.push(OpenTabRef {
+                tab: slot.tab,
+                document_id: slot.session.document_id.clone(),
+                path: slot.session.path.clone(),
+                name: crate::documents::tab_name(app, &slot.session),
+                has_dedicated: slot.dedicated_chat,
+                links: session_design_links(&slot.session),
+            });
+        }
+    }
+    let subtrees = if open_tabs.iter().any(|t| t.has_dedicated) {
+        build_dedicated_subtrees_with_disk_cache(&open_tabs, &mut cache.disk_links)
+    } else {
+        Vec::new()
+    };
+    let background_lock_info = build_background_lock_info(&subtrees);
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    {
+        cache.rebuilds += 1;
+    }
+    let snapshot = Arc::new(DedicatedLockSnapshot {
+        names_from_file: app.preferences.names_from_file,
+        scope,
+        network_policy,
+        allowed_hosts,
+        tabs,
+        open_tabs,
+        subtrees,
+        background_lock_info,
+    });
+    cache.snapshot = Some(Arc::clone(&snapshot));
+    snapshot
+}
+
+fn collect_linked_descendants_with_disk_cache(
+    root_path: Option<&str>,
+    direct_links: &[String],
+    open_tabs: &[OpenTabRef],
+    disk_cache: &mut DedicatedDiskLinkCache,
+) -> Vec<String> {
     let mut cache = PathIdentityCache::new();
-    collect_linked_descendants_with_cache(root_path, direct_links, open_tabs, &mut cache).0
+    collect_linked_descendants_with_cache(root_path, direct_links, open_tabs, &mut cache, disk_cache).0
 }
 
 fn collect_linked_descendants_with_cache(
@@ -5322,6 +5614,7 @@ fn collect_linked_descendants_with_cache(
     direct_links: &[String],
     open_tabs: &[OpenTabRef],
     cache: &mut PathIdentityCache,
+    disk_cache: &mut DedicatedDiskLinkCache,
 ) -> (Vec<String>, HashSet<std::path::PathBuf>) {
     const MAX_LINK_EDGES: usize = 65_536;
     const MAX_LINK_SCAN_BYTES: u64 = 64 << 20;
@@ -5363,10 +5656,10 @@ fn collect_linked_descendants_with_cache(
         } else {
             #[cfg(not(target_arch = "wasm32"))]
             if solidcraft_engine::io::is_design_path(&current)
-                && solidcraft_engine::io::vfs::design_path_refusal(&current, root_path).is_none()
-                && let Ok(Some(raw_paths)) = solidcraft_engine::io::read_design_link_paths_file(&current, root_path, &mut scan_left)
+                && solidcraft_engine::io::vfs::check_design_path(&current, root_path).is_ok()
+                && let Some(raw_paths) = disk_cache.read_design_link_paths(&current, &current_key, root_path, &mut scan_left)
             {
-                for raw in raw_paths {
+                for raw in raw_paths.iter() {
                     let trimmed = raw.trim();
                     if trimmed.is_empty() || solidcraft_engine::io::vfs::design_path_refusal(trimmed, Some(&current)).is_some() {
                         continue;
@@ -5377,6 +5670,8 @@ fn collect_linked_descendants_with_cache(
                     }
                 }
             }
+            #[cfg(target_arch = "wasm32")]
+            let _ = &mut *disk_cache;
             let _ = &mut scan_left;
         }
         for child in children {
@@ -5420,12 +5715,18 @@ impl DedicatedSubtree {
     }
 }
 
+#[cfg(test)]
 fn build_dedicated_subtrees(open_tabs: &[OpenTabRef]) -> Vec<DedicatedSubtree> {
+    build_dedicated_subtrees_with_disk_cache(open_tabs, &mut DedicatedDiskLinkCache::default())
+}
+
+fn build_dedicated_subtrees_with_disk_cache(open_tabs: &[OpenTabRef], disk_cache: &mut DedicatedDiskLinkCache) -> Vec<DedicatedSubtree> {
     let mut cache = PathIdentityCache::new();
     let mut out = Vec::new();
     for owner in open_tabs.iter().filter(|t| t.has_dedicated) {
         let direct: Vec<String> = owner.links.iter().map(|(_, p)| p.clone()).collect();
-        let (descendant_paths, descendant_keys) = collect_linked_descendants_with_cache(owner.path.as_deref(), &direct, open_tabs, &mut cache);
+        let (descendant_paths, descendant_keys) =
+            collect_linked_descendants_with_cache(owner.path.as_deref(), &direct, open_tabs, &mut cache, disk_cache);
         let owner_key = owner.path.as_deref().map(|p| cache.key(p, owner.path.as_deref()));
         let mut member_tabs = Vec::new();
         if owner.tab != 0 {
@@ -5473,32 +5774,12 @@ struct LockContext {
     dedicated_owner_tab: Option<u64>,
     own_edit_in_place_assembly: Option<String>,
     shared_session: bool,
-    open_tabs: Vec<OpenTabRef>,
-    subtrees: std::cell::OnceCell<Vec<DedicatedSubtree>>,
+    snapshot: Arc<DedicatedLockSnapshot>,
 }
 
 impl LockContext {
     fn from_app(app: &SolveApp, own_tab: u64, own_session: &solidcraft_engine::Session, dedicated_owner_tab: Option<u64>) -> Self {
         let active_tab = app.docs.current_tab();
-        let mut open_tabs = Vec::with_capacity(app.docs.count());
-        open_tabs.push(OpenTabRef {
-            tab: active_tab,
-            document_id: app.session.document_id.clone(),
-            path: app.session.path.clone(),
-            name: crate::documents::tab_name(app, &app.session),
-            has_dedicated: app.docs.active_dedicated_chat,
-            links: session_design_links(&app.session),
-        });
-        for slot in app.docs.background_slots() {
-            open_tabs.push(OpenTabRef {
-                tab: slot.tab,
-                document_id: slot.session.document_id.clone(),
-                path: slot.session.path.clone(),
-                name: crate::documents::tab_name(app, &slot.session),
-                has_dedicated: slot.dedicated_chat,
-                links: session_design_links(&slot.session),
-            });
-        }
         let own_edit_in_place_assembly = if own_tab == active_tab {
             app.edit_in_place.active.as_ref().map(|c| c.assembly.clone())
         } else {
@@ -5511,17 +5792,16 @@ impl LockContext {
             dedicated_owner_tab,
             own_edit_in_place_assembly,
             shared_session: app.preferences.agent_shared_session,
-            open_tabs,
-            subtrees: std::cell::OnceCell::new(),
+            snapshot: cached_dedicated_snapshot(app),
         }
     }
 
+    fn open_tabs(&self) -> &[OpenTabRef] {
+        &self.snapshot.open_tabs
+    }
+
     fn subtrees(&self) -> &[DedicatedSubtree] {
-        self.subtrees.get_or_init(
-            || {
-                if self.open_tabs.iter().any(|t| t.has_dedicated) { build_dedicated_subtrees(&self.open_tabs) } else { Vec::new() }
-            },
-        )
+        &self.snapshot.subtrees
     }
 
     fn subtree_for_owner(&self, owner_tab: u64) -> Option<&DedicatedSubtree> {
@@ -5538,7 +5818,7 @@ impl LockContext {
 
     fn owners_for_key(&self, key: &str) -> Vec<&DedicatedSubtree> {
         let mut out: Vec<&DedicatedSubtree> = Vec::new();
-        for tab in &self.open_tabs {
+        for tab in self.open_tabs() {
             if Self::matches_tab(tab, key) {
                 for sub in self.owners_for_tab(tab.tab) {
                     if !out.iter().any(|existing| existing.owner_tab == sub.owner_tab) {
@@ -5652,7 +5932,7 @@ fn check_dedicated_confinement(
     }
 
     for key in request_doc_keys(req) {
-        let matched = ctx.open_tabs.iter().find(|t| LockContext::matches_tab(t, &key));
+        let matched = ctx.open_tabs().iter().find(|t| LockContext::matches_tab(t, &key));
         if !matched.is_some_and(|t| tab_in_subtree(t.tab)) {
             return Some(dedicated_confinement_refusal(&req.method));
         }
@@ -5681,7 +5961,7 @@ fn check_dedicated_confinement(
             else {
                 return Some(dedicated_confinement_refusal("document.activate"));
             };
-            let matched = ctx.open_tabs.iter().find(|t| LockContext::matches_tab(t, doc_key));
+            let matched = ctx.open_tabs().iter().find(|t| LockContext::matches_tab(t, doc_key));
             if !matched.is_some_and(|t| tab_in_subtree(t.tab)) {
                 return Some(dedicated_confinement_refusal("document.activate"));
             }
@@ -5689,9 +5969,9 @@ fn check_dedicated_confinement(
         }
         if resolved == "document.close" {
             let target = if let Some(id) = cmd_params.get("document_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-                ctx.open_tabs.iter().find(|t| t.document_id == id)
+                ctx.open_tabs().iter().find(|t| t.document_id == id)
             } else {
-                ctx.open_tabs.iter().find(|t| t.tab == ctx.own_tab)
+                ctx.open_tabs().iter().find(|t| t.tab == ctx.own_tab)
             };
             let Some(target) = target else {
                 return Some(dedicated_confinement_refusal("document.close"));
@@ -5758,7 +6038,7 @@ fn check_dedicated_confinement(
                     return Some(dedicated_confinement_refusal("assembly.propagate"));
                 }
                 if let Some(root) = cmd_params.get("root").and_then(Value::as_str)
-                    && ctx.open_tabs.iter().any(|t| !tab_in_subtree(t.tab) && t.path.as_deref().is_some_and(|tp| path_is_within_root(tp, root)))
+                    && ctx.open_tabs().iter().any(|t| !tab_in_subtree(t.tab) && t.path.as_deref().is_some_and(|tp| path_is_within_root(tp, root)))
                 {
                     return Some(dedicated_confinement_refusal("assembly.propagate"));
                 }
@@ -5781,7 +6061,7 @@ fn check_dedicated_confinement(
                 let is_design_target =
                     matches!(resolved, "file.save" | "file.save_as" | "file.move" | "file.trash" | "component.relink" | "component.extract")
                         || solidcraft_engine::io::is_design_path(&resolved_p)
-                        || ctx.open_tabs.iter().any(|t| t.path.as_deref().is_some_and(|tp| crate::documents::same_path(tp, &resolved_p)));
+                        || ctx.open_tabs().iter().any(|t| t.path.as_deref().is_some_and(|tp| crate::documents::same_path(tp, &resolved_p)));
                 if is_design_target && !path_in_subtree(&resolved_p) {
                     return Some(dedicated_confinement_refusal(resolved));
                 }
@@ -5796,7 +6076,7 @@ fn check_dedicated_confinement(
             return Some(dedicated_shared_write_refusal(Some(&ctx.own_name), &owners));
         }
         for key in request_doc_keys(req) {
-            if let Some(t) = ctx.open_tabs.iter().find(|t| LockContext::matches_tab(t, &key))
+            if let Some(t) = ctx.open_tabs().iter().find(|t| LockContext::matches_tab(t, &key))
                 && let Some(owners) = ctx.shared_owners_for_tab(t.tab)
             {
                 return Some(dedicated_shared_write_refusal(Some(&t.name), &owners));
@@ -5971,6 +6251,15 @@ pub(crate) fn refuse_dedicated_locked_request(app: &mut SolveApp, req: &ControlR
     None
 }
 
+fn take_pending_tool_requests(chat: &AgentChat) -> Option<Vec<ControlRequest>> {
+    let rx = chat.tools_rx.as_ref()?;
+    let mut reqs = Vec::new();
+    for req in rx.try_iter().take(64) {
+        reqs.push(req);
+    }
+    Some(reqs)
+}
+
 /// The requests the agent's tools sent through the chat's endpoint: each one passes the gate.
 fn pump_tools(app: &mut SolveApp) {
     let active_tab = app.docs.current_tab();
@@ -5979,9 +6268,18 @@ fn pump_tools(app: &mut SolveApp) {
             let owner_tab = active_tab;
             let working_tab = app.agent_chat.target_tab().unwrap_or(owner_tab);
             if working_tab != active_tab {
-                let lock_ctx = app.docs.slot_for_tab(working_tab).map(|s| LockContext::from_app(app, working_tab, &s.session, Some(owner_tab)));
+                if app.docs.slot_for_tab(working_tab).is_none() {
+                    return;
+                }
+                let Some(pending) = take_pending_tool_requests(&app.agent_chat) else { return };
+                if pending.is_empty() && app.agent_chat.held.is_empty() {
+                    return;
+                }
+                let lock_ctx = (!pending.is_empty())
+                    .then(|| app.docs.slot_for_tab(working_tab).map(|s| LockContext::from_app(app, working_tab, &s.session, Some(owner_tab))))
+                    .flatten();
                 let SolveApp { agent_chat, docs, preferences, policy, control_held, chat_jobs, .. } = app;
-                if let (Some(slot), Some(lock_ctx)) = (docs.slot_for_tab_mut(working_tab), lock_ctx) {
+                if let Some(slot) = docs.slot_for_tab_mut(working_tab) {
                     pump_tools_for(
                         agent_chat,
                         &mut slot.session,
@@ -5991,30 +6289,41 @@ fn pump_tools(app: &mut SolveApp) {
                         Some(control_held),
                         Some(&mut chat_jobs.held),
                         false,
-                        Some(&lock_ctx),
+                        pending,
+                        lock_ctx.as_ref(),
                     );
                 }
                 return;
             }
         } else {
             if let Some(tab) = app.agent_chat.target_tab().filter(|tab| *tab != active_tab) {
-                let lock_ctx = app.docs.slot_for_tab(tab).map(|s| LockContext::from_app(app, tab, &s.session, None));
-                let SolveApp { agent_chat, docs, preferences, policy, control_held, chat_jobs, .. } = app;
-                if let (Some(slot), Some(lock_ctx)) = (docs.slot_for_tab_mut(tab), lock_ctx) {
-                    pump_tools_for(
-                        agent_chat,
-                        &mut slot.session,
-                        preferences,
-                        policy,
-                        &mut slot.jobs.chat_jobs.held,
-                        Some(control_held),
-                        Some(&mut chat_jobs.held),
-                        false,
-                        Some(&lock_ctx),
-                    );
+                if app.docs.slot_for_tab(tab).is_some()
+                    && let Some(pending) = take_pending_tool_requests(&app.agent_chat)
+                    && (!pending.is_empty() || !app.agent_chat.held.is_empty())
+                {
+                    let lock_ctx = (!pending.is_empty())
+                        .then(|| app.docs.slot_for_tab(tab).map(|s| LockContext::from_app(app, tab, &s.session, None)))
+                        .flatten();
+                    let SolveApp { agent_chat, docs, preferences, policy, control_held, chat_jobs, .. } = app;
+                    if let Some(slot) = docs.slot_for_tab_mut(tab) {
+                        pump_tools_for(
+                            agent_chat,
+                            &mut slot.session,
+                            preferences,
+                            policy,
+                            &mut slot.jobs.chat_jobs.held,
+                            Some(control_held),
+                            Some(&mut chat_jobs.held),
+                            false,
+                            pending,
+                            lock_ctx.as_ref(),
+                        );
+                    }
                 }
-            } else {
-                let lock_ctx = LockContext::from_app(app, active_tab, &app.session, None);
+            } else if let Some(pending) = take_pending_tool_requests(&app.agent_chat)
+                && (!pending.is_empty() || !app.agent_chat.held.is_empty())
+            {
+                let lock_ctx = (!pending.is_empty()).then(|| LockContext::from_app(app, active_tab, &app.session, None));
                 pump_tools_for(
                     &mut app.agent_chat,
                     &mut app.session,
@@ -6024,15 +6333,32 @@ fn pump_tools(app: &mut SolveApp) {
                     None,
                     None,
                     true,
-                    Some(&lock_ctx),
+                    pending,
+                    lock_ctx.as_ref(),
                 );
             }
             let bg_fg_idx = if !app.docs.active_dedicated_chat { app.docs.slots_iter_dedicated_targeting(active_tab) } else { None };
-            if let Some((slot_idx, owner_tab)) = bg_fg_idx {
-                let lock_ctx = LockContext::from_app(app, active_tab, &app.session, Some(owner_tab));
+            if let Some((slot_idx, owner_tab)) = bg_fg_idx
+                && let Some(pending) = app
+                    .docs
+                    .slot(slot_idx)
+                    .and_then(|s| take_pending_tool_requests(&s.agent_chat).filter(|p| !p.is_empty() || !s.agent_chat.held.is_empty()))
+            {
+                let lock_ctx = (!pending.is_empty()).then(|| LockContext::from_app(app, active_tab, &app.session, Some(owner_tab)));
                 let SolveApp { docs, session, preferences, policy, chat_jobs, .. } = app;
                 if let Some(slot) = docs.slot_mut(slot_idx) {
-                    pump_tools_for(&mut slot.agent_chat, session, preferences, policy, &mut chat_jobs.held, None, None, true, Some(&lock_ctx));
+                    pump_tools_for(
+                        &mut slot.agent_chat,
+                        session,
+                        preferences,
+                        policy,
+                        &mut chat_jobs.held,
+                        None,
+                        None,
+                        true,
+                        pending,
+                        lock_ctx.as_ref(),
+                    );
                 }
             }
             return;
@@ -6041,6 +6367,13 @@ fn pump_tools(app: &mut SolveApp) {
     if !app.preferences.agent_shared_session
         && let Some(tab) = app.agent_chat.target_tab().filter(|tab| *tab != active_tab)
     {
+        if app.docs.slot_for_tab(tab).is_none() {
+            return;
+        }
+        let Some(pending) = take_pending_tool_requests(&app.agent_chat) else { return };
+        if pending.is_empty() && app.agent_chat.held.is_empty() {
+            return;
+        }
         let SolveApp { agent_chat, docs, preferences, policy, control_held, chat_jobs, .. } = app;
         if let Some(slot) = docs.slot_for_tab_mut(tab) {
             pump_tools_for(
@@ -6052,14 +6385,30 @@ fn pump_tools(app: &mut SolveApp) {
                 Some(control_held),
                 Some(&mut chat_jobs.held),
                 false,
+                pending,
                 None,
             );
         }
         return;
     }
+    let Some(pending) = take_pending_tool_requests(&app.agent_chat) else { return };
+    if pending.is_empty() && app.agent_chat.held.is_empty() {
+        return;
+    }
     let dedicated_owner = app.agent_chat.dedicated.then_some(active_tab);
-    let lock_ctx = LockContext::from_app(app, active_tab, &app.session, dedicated_owner);
-    pump_tools_for(&mut app.agent_chat, &mut app.session, &app.preferences, &app.policy, &mut app.chat_jobs.held, None, None, true, Some(&lock_ctx));
+    let lock_ctx = (!pending.is_empty()).then(|| LockContext::from_app(app, active_tab, &app.session, dedicated_owner));
+    pump_tools_for(
+        &mut app.agent_chat,
+        &mut app.session,
+        &app.preferences,
+        &app.policy,
+        &mut app.chat_jobs.held,
+        None,
+        None,
+        true,
+        pending,
+        lock_ctx.as_ref(),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6072,14 +6421,14 @@ fn pump_tools_for(
     mut foreground_held: Option<&mut std::collections::VecDeque<ControlRequest>>,
     mut document_routed_held: Option<&mut std::collections::VecDeque<ControlRequest>>,
     foreground: bool,
+    pending: Vec<ControlRequest>,
     lock_ctx: Option<&LockContext>,
 ) {
-    let Some(rx) = chat.tools_rx.take() else { return };
     let configured = preferences.agent_chat_turn_limit;
     let limit = if configured == 0 { u32::MAX } else { configured.clamp(1, 1000) };
     // The organization's permissions, when its policy sets them (see `agents::mode_in_force`).
     let policy_mode = policy.locks("ai_permissions").then_some(preferences.ai_permissions);
-    for mut req in rx.try_iter().take(64) {
+    for mut req in pending {
         if req.method == "mcp.options" {
             let _ = req.reply.send(json!({"ok": true, "result": {"compact": preferences.mcp_compact, "in_app_assistant": true}}));
             continue;
@@ -6232,8 +6581,10 @@ fn pump_tools_for(
             gate::Verdict::Unknown(e) => refuse(req, e),
         }
     }
-    chat.tools_rx = Some(rx);
     // Questions nobody answered: the agent stopped waiting long ago.
+    if chat.held.is_empty() {
+        return;
+    }
     let now = crate::now_ms();
     let stale: Vec<_> = chat
         .held
@@ -6509,18 +6860,14 @@ fn poll_shared_agent_chat(app: &mut SolveApp, ctx: &egui::Context) {
     let active_tab = app.docs.active_tab();
     let target_tab = app.docs.shared_agent_chat.as_ref().and_then(|c| c.target_tab());
     let bg_target = target_tab.filter(|t| *t != active_tab);
-    let lock_ctx = match bg_target {
-        Some(tab) => app.docs.slot_for_tab(tab).map(|s| LockContext::from_app(app, tab, &s.session, None)),
-        None => Some(LockContext::from_app(app, active_tab, &app.session, None)),
-    };
-    let release_idle = {
-        let SolveApp { docs, preferences, policy, agent_chat, session, cam, chat_jobs, control_held, .. } = app;
+    let (release_idle, pending) = {
+        let SolveApp { docs, preferences, policy, agent_chat, session, cam, .. } = app;
         let (background_slots, Some(main_chat)) = docs.background_and_shared_mut() else {
             return;
         };
         take_loaded_on(main_chat, ctx);
         let mut release_idle = false;
-        if let Some(tab) = bg_target {
+        let pending = if let Some(tab) = bg_target {
             if let Some(slot) = background_slots.into_iter().find(|s| s.tab == tab) {
                 release_idle |= poll_background_events(
                     main_chat,
@@ -6534,17 +6881,9 @@ fn poll_shared_agent_chat(app: &mut SolveApp, ctx: &egui::Context) {
                     Some(tab),
                     false,
                 );
-                pump_tools_for(
-                    main_chat,
-                    &mut slot.session,
-                    preferences,
-                    policy,
-                    &mut slot.jobs.chat_jobs.held,
-                    Some(control_held),
-                    Some(&mut chat_jobs.held),
-                    false,
-                    lock_ctx.as_ref(),
-                );
+                take_pending_tool_requests(main_chat).filter(|p| !p.is_empty() || !main_chat.held.is_empty())
+            } else {
+                None
             }
         } else {
             release_idle |= poll_background_events(
@@ -6559,14 +6898,45 @@ fn poll_shared_agent_chat(app: &mut SolveApp, ctx: &egui::Context) {
                 Some(target_tab.unwrap_or(active_tab)),
                 true,
             );
-            pump_tools_for(main_chat, session, preferences, policy, &mut chat_jobs.held, None, None, false, lock_ctx.as_ref());
-        }
+            take_pending_tool_requests(main_chat).filter(|p| !p.is_empty() || !main_chat.held.is_empty())
+        };
         drain_shared_caches(main_chat, agent_chat);
-        if matches!(main_chat.state(), State::Busy | State::Starting) || !main_chat.held.is_empty() || !main_chat.loading.is_empty() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(250));
-        }
-        release_idle
+        (release_idle, pending)
     };
+    if let Some(pending) = pending {
+        let lock_ctx = (!pending.is_empty())
+            .then(|| match bg_target {
+                Some(tab) => app.docs.slot_for_tab(tab).map(|s| LockContext::from_app(app, tab, &s.session, None)),
+                None => Some(LockContext::from_app(app, active_tab, &app.session, None)),
+            })
+            .flatten();
+        let SolveApp { docs, preferences, policy, session, chat_jobs, control_held, .. } = app;
+        if let (background_slots, Some(main_chat)) = docs.background_and_shared_mut() {
+            if let Some(tab) = bg_target {
+                if let Some(slot) = background_slots.into_iter().find(|s| s.tab == tab) {
+                    pump_tools_for(
+                        main_chat,
+                        &mut slot.session,
+                        preferences,
+                        policy,
+                        &mut slot.jobs.chat_jobs.held,
+                        Some(control_held),
+                        Some(&mut chat_jobs.held),
+                        false,
+                        pending,
+                        lock_ctx.as_ref(),
+                    );
+                }
+            } else {
+                pump_tools_for(main_chat, session, preferences, policy, &mut chat_jobs.held, None, None, false, pending, lock_ctx.as_ref());
+            }
+        }
+    }
+    if app.docs.shared_agent_chat.as_deref().is_some_and(|main_chat| {
+        matches!(main_chat.state(), State::Busy | State::Starting) || !main_chat.held.is_empty() || !main_chat.loading.is_empty()
+    }) {
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    }
     if release_idle {
         crate::documents::release_idle_background_forms(app);
     }
@@ -6582,18 +6952,14 @@ fn poll_active_tab_dedicated_chat(app: &mut SolveApp, ctx: &egui::Context) {
     let active_tab = app.docs.current_tab();
     let target_tab = app.docs.active_tab_dedicated_chat.as_ref().and_then(|c| c.target_tab());
     let bg_target = target_tab.filter(|t| *t != active_tab);
-    let lock_ctx = match bg_target {
-        Some(tab) => app.docs.slot_for_tab(tab).map(|s| LockContext::from_app(app, tab, &s.session, Some(active_tab))),
-        None => Some(LockContext::from_app(app, active_tab, &app.session, Some(active_tab))),
-    };
-    let release_idle = {
-        let SolveApp { docs, preferences, policy, agent_chat, session, cam, chat_jobs, control_held, .. } = app;
+    let (release_idle, pending) = {
+        let SolveApp { docs, preferences, policy, agent_chat, session, cam, .. } = app;
         let (background_slots, Some(dedicated)) = docs.background_and_active_dedicated_mut() else {
             return;
         };
         take_loaded_on(dedicated, ctx);
         let mut release_idle = false;
-        if let Some(tab) = bg_target {
+        let pending = if let Some(tab) = bg_target {
             if let Some(slot) = background_slots.into_iter().find(|s| s.tab == tab) {
                 // A turn that ends on another tab leaves the queue paused, as when Dedicated is
                 // shown (`after_turn`): parking it behind Main must not send the follow-up there.
@@ -6609,29 +6975,52 @@ fn poll_active_tab_dedicated_chat(app: &mut SolveApp, ctx: &egui::Context) {
                     Some(tab),
                     false,
                 );
-                pump_tools_for(
-                    dedicated,
-                    &mut slot.session,
-                    preferences,
-                    policy,
-                    &mut slot.jobs.chat_jobs.held,
-                    Some(control_held),
-                    Some(&mut chat_jobs.held),
-                    false,
-                    lock_ctx.as_ref(),
-                );
+                take_pending_tool_requests(dedicated).filter(|p| !p.is_empty() || !dedicated.held.is_empty())
+            } else {
+                None
             }
         } else {
             release_idle |=
                 poll_background_events(dedicated, session, cam, preferences, policy, &entries, viewport_dark, show_grid, Some(active_tab), true);
-            pump_tools_for(dedicated, session, preferences, policy, &mut chat_jobs.held, None, None, true, lock_ctx.as_ref());
-        }
+            take_pending_tool_requests(dedicated).filter(|p| !p.is_empty() || !dedicated.held.is_empty())
+        };
         drain_shared_caches(dedicated, agent_chat);
-        if matches!(dedicated.state(), State::Busy | State::Starting) || !dedicated.held.is_empty() || !dedicated.loading.is_empty() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(250));
-        }
-        release_idle
+        (release_idle, pending)
     };
+    if let Some(pending) = pending {
+        let lock_ctx = (!pending.is_empty())
+            .then(|| match bg_target {
+                Some(tab) => app.docs.slot_for_tab(tab).map(|s| LockContext::from_app(app, tab, &s.session, Some(active_tab))),
+                None => Some(LockContext::from_app(app, active_tab, &app.session, Some(active_tab))),
+            })
+            .flatten();
+        let SolveApp { docs, preferences, policy, session, chat_jobs, control_held, .. } = app;
+        if let (background_slots, Some(dedicated)) = docs.background_and_active_dedicated_mut() {
+            if let Some(tab) = bg_target {
+                if let Some(slot) = background_slots.into_iter().find(|s| s.tab == tab) {
+                    pump_tools_for(
+                        dedicated,
+                        &mut slot.session,
+                        preferences,
+                        policy,
+                        &mut slot.jobs.chat_jobs.held,
+                        Some(control_held),
+                        Some(&mut chat_jobs.held),
+                        false,
+                        pending,
+                        lock_ctx.as_ref(),
+                    );
+                }
+            } else {
+                pump_tools_for(dedicated, session, preferences, policy, &mut chat_jobs.held, None, None, true, pending, lock_ctx.as_ref());
+            }
+        }
+    }
+    if app.docs.active_tab_dedicated_chat.as_deref().is_some_and(|dedicated| {
+        matches!(dedicated.state(), State::Busy | State::Starting) || !dedicated.held.is_empty() || !dedicated.loading.is_empty()
+    }) {
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    }
     if release_idle {
         crate::documents::release_idle_background_forms(app);
     }
@@ -6663,107 +7052,153 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
     let mut release_idle = false;
     for (slot_idx, owner_tab, is_dedicated, working_tab) in targets {
         if working_tab == owner_tab {
-            let lock_ctx = shared
-                .then(|| app.docs.slot(slot_idx).map(|s| LockContext::from_app(app, owner_tab, &s.session, is_dedicated.then_some(owner_tab))))
-                .flatten();
-            let SolveApp { docs, preferences, policy, agent_chat, control_held, chat_jobs, .. } = app;
-            let Some(slot) = docs.slot_mut(slot_idx) else { continue };
-            let target_tab = is_dedicated.then_some(owner_tab);
-            let fg_held = (is_dedicated || !preferences.agent_follow_opened_tabs).then_some(control_held);
-            take_loaded_on(&mut slot.agent_chat, ctx);
-            release_idle |= poll_background_events(
-                &mut slot.agent_chat,
-                &mut slot.session,
-                &slot.cam,
-                preferences,
-                policy,
-                &entries,
-                viewport_dark,
-                show_grid,
-                target_tab,
-                true,
-            );
-            drain_shared_caches(&mut slot.agent_chat, agent_chat);
-            pump_tools_for(
-                &mut slot.agent_chat,
-                &mut slot.session,
-                preferences,
-                policy,
-                &mut slot.jobs.chat_jobs.held,
-                fg_held,
-                Some(&mut chat_jobs.held),
-                false,
-                lock_ctx.as_ref(),
-            );
-            if slot.jobs.chat_jobs.has_chat_work() {
-                ctx.request_repaint_after(std::time::Duration::from_millis(100));
-            } else if matches!(slot.agent_chat.state(), State::Busy | State::Starting) || !slot.agent_chat.held.is_empty() {
-                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            let pending = {
+                let SolveApp { docs, preferences, policy, agent_chat, .. } = app;
+                let Some(slot) = docs.slot_mut(slot_idx) else { continue };
+                let target_tab = is_dedicated.then_some(owner_tab);
+                take_loaded_on(&mut slot.agent_chat, ctx);
+                release_idle |= poll_background_events(
+                    &mut slot.agent_chat,
+                    &mut slot.session,
+                    &slot.cam,
+                    preferences,
+                    policy,
+                    &entries,
+                    viewport_dark,
+                    show_grid,
+                    target_tab,
+                    true,
+                );
+                drain_shared_caches(&mut slot.agent_chat, agent_chat);
+                take_pending_tool_requests(&slot.agent_chat).filter(|p| !p.is_empty() || !slot.agent_chat.held.is_empty())
+            };
+            if let Some(pending) = pending {
+                let lock_ctx = (shared && !pending.is_empty())
+                    .then(|| app.docs.slot(slot_idx).map(|s| LockContext::from_app(app, owner_tab, &s.session, is_dedicated.then_some(owner_tab))))
+                    .flatten();
+                let SolveApp { docs, preferences, policy, control_held, chat_jobs, .. } = app;
+                if let Some(slot) = docs.slot_mut(slot_idx) {
+                    let fg_held = (is_dedicated || !preferences.agent_follow_opened_tabs).then_some(control_held);
+                    pump_tools_for(
+                        &mut slot.agent_chat,
+                        &mut slot.session,
+                        preferences,
+                        policy,
+                        &mut slot.jobs.chat_jobs.held,
+                        fg_held,
+                        Some(&mut chat_jobs.held),
+                        false,
+                        pending,
+                        lock_ctx.as_ref(),
+                    );
+                }
+            }
+            if let Some(slot) = app.docs.slot(slot_idx) {
+                if slot.jobs.chat_jobs.has_chat_work() {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                } else if matches!(slot.agent_chat.state(), State::Busy | State::Starting) || !slot.agent_chat.held.is_empty() {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                }
             }
         } else if working_tab == active_tab {
-            let lock_ctx = shared.then(|| LockContext::from_app(app, active_tab, &app.session, is_dedicated.then_some(owner_tab)));
-            let SolveApp { docs, preferences, policy, agent_chat, session, cam, chat_jobs, control_held, .. } = app;
-            let Some(slot) = docs.slot_mut(slot_idx) else { continue };
-            let fg_held = (!is_dedicated).then_some(control_held);
-            take_loaded_on(&mut slot.agent_chat, ctx);
-            // A Dedicated turn that ends away from its owner tab leaves its queue paused, as
-            // `after_turn` does when it is shown; the same below.
-            let _ = poll_background_events(
-                &mut slot.agent_chat,
-                session,
-                cam,
-                preferences,
-                policy,
-                &entries,
-                viewport_dark,
-                show_grid,
-                Some(active_tab),
-                !is_dedicated,
-            );
-            drain_shared_caches(&mut slot.agent_chat, agent_chat);
-            pump_tools_for(&mut slot.agent_chat, session, preferences, policy, &mut chat_jobs.held, fg_held, None, is_dedicated, lock_ctx.as_ref());
-            if chat_jobs.has_chat_work() || slot.jobs.chat_jobs.has_chat_work() {
-                ctx.request_repaint_after(std::time::Duration::from_millis(100));
-            } else if matches!(slot.agent_chat.state(), State::Busy | State::Starting) || !slot.agent_chat.held.is_empty() {
-                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            let pending = {
+                let SolveApp { docs, preferences, policy, agent_chat, session, cam, .. } = app;
+                let Some(slot) = docs.slot_mut(slot_idx) else { continue };
+                take_loaded_on(&mut slot.agent_chat, ctx);
+                // A Dedicated turn that ends away from its owner tab leaves its queue paused, as
+                // `after_turn` does when it is shown; the same below.
+                let _ = poll_background_events(
+                    &mut slot.agent_chat,
+                    session,
+                    cam,
+                    preferences,
+                    policy,
+                    &entries,
+                    viewport_dark,
+                    show_grid,
+                    Some(active_tab),
+                    !is_dedicated,
+                );
+                drain_shared_caches(&mut slot.agent_chat, agent_chat);
+                take_pending_tool_requests(&slot.agent_chat).filter(|p| !p.is_empty() || !slot.agent_chat.held.is_empty())
+            };
+            if let Some(pending) = pending {
+                let lock_ctx =
+                    (shared && !pending.is_empty()).then(|| LockContext::from_app(app, active_tab, &app.session, is_dedicated.then_some(owner_tab)));
+                let SolveApp { docs, preferences, policy, session, chat_jobs, control_held, .. } = app;
+                if let Some(slot) = docs.slot_mut(slot_idx) {
+                    let fg_held = (!is_dedicated).then_some(control_held);
+                    pump_tools_for(
+                        &mut slot.agent_chat,
+                        session,
+                        preferences,
+                        policy,
+                        &mut chat_jobs.held,
+                        fg_held,
+                        None,
+                        is_dedicated,
+                        pending,
+                        lock_ctx.as_ref(),
+                    );
+                }
+            }
+            if let Some(slot) = app.docs.slot(slot_idx) {
+                if app.chat_jobs.has_chat_work() || slot.jobs.chat_jobs.has_chat_work() {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                } else if matches!(slot.agent_chat.state(), State::Busy | State::Starting) || !slot.agent_chat.held.is_empty() {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                }
             }
         } else if let Some(target_idx) = app.docs.tab_index(working_tab)
             && target_idx != slot_idx
         {
-            let lock_ctx = shared
-                .then(|| app.docs.slot(target_idx).map(|s| LockContext::from_app(app, working_tab, &s.session, is_dedicated.then_some(owner_tab))))
-                .flatten();
-            let SolveApp { docs, preferences, policy, agent_chat, control_held, chat_jobs, .. } = app;
-            let Some((owner_slot, target_slot)) = docs.slot_pair_mut(slot_idx, target_idx) else { continue };
-            take_loaded_on(&mut owner_slot.agent_chat, ctx);
-            release_idle |= poll_background_events(
-                &mut owner_slot.agent_chat,
-                &mut target_slot.session,
-                &target_slot.cam,
-                preferences,
-                policy,
-                &entries,
-                viewport_dark,
-                show_grid,
-                Some(working_tab),
-                !is_dedicated,
-            );
-            drain_shared_caches(&mut owner_slot.agent_chat, agent_chat);
-            pump_tools_for(
-                &mut owner_slot.agent_chat,
-                &mut target_slot.session,
-                preferences,
-                policy,
-                &mut target_slot.jobs.chat_jobs.held,
-                Some(control_held),
-                Some(&mut chat_jobs.held),
-                false,
-                lock_ctx.as_ref(),
-            );
-            if target_slot.jobs.chat_jobs.has_chat_work() || owner_slot.jobs.chat_jobs.has_chat_work() {
-                ctx.request_repaint_after(std::time::Duration::from_millis(100));
-            } else if matches!(owner_slot.agent_chat.state(), State::Busy | State::Starting) || !owner_slot.agent_chat.held.is_empty() {
-                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            let pending = {
+                let SolveApp { docs, preferences, policy, agent_chat, .. } = app;
+                let Some((owner_slot, target_slot)) = docs.slot_pair_mut(slot_idx, target_idx) else { continue };
+                take_loaded_on(&mut owner_slot.agent_chat, ctx);
+                release_idle |= poll_background_events(
+                    &mut owner_slot.agent_chat,
+                    &mut target_slot.session,
+                    &target_slot.cam,
+                    preferences,
+                    policy,
+                    &entries,
+                    viewport_dark,
+                    show_grid,
+                    Some(working_tab),
+                    !is_dedicated,
+                );
+                drain_shared_caches(&mut owner_slot.agent_chat, agent_chat);
+                take_pending_tool_requests(&owner_slot.agent_chat).filter(|p| !p.is_empty() || !owner_slot.agent_chat.held.is_empty())
+            };
+            if let Some(pending) = pending {
+                let lock_ctx = (shared && !pending.is_empty())
+                    .then(|| {
+                        app.docs.slot(target_idx).map(|s| LockContext::from_app(app, working_tab, &s.session, is_dedicated.then_some(owner_tab)))
+                    })
+                    .flatten();
+                let SolveApp { docs, preferences, policy, control_held, chat_jobs, .. } = app;
+                if let Some((owner_slot, target_slot)) = docs.slot_pair_mut(slot_idx, target_idx) {
+                    pump_tools_for(
+                        &mut owner_slot.agent_chat,
+                        &mut target_slot.session,
+                        preferences,
+                        policy,
+                        &mut target_slot.jobs.chat_jobs.held,
+                        Some(control_held),
+                        Some(&mut chat_jobs.held),
+                        false,
+                        pending,
+                        lock_ctx.as_ref(),
+                    );
+                }
+            }
+            if let (Some(owner_slot), Some(target_slot)) = (app.docs.slot(slot_idx), app.docs.slot(target_idx)) {
+                if target_slot.jobs.chat_jobs.has_chat_work() || owner_slot.jobs.chat_jobs.has_chat_work() {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                } else if matches!(owner_slot.agent_chat.state(), State::Busy | State::Starting) || !owner_slot.agent_chat.held.is_empty() {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                }
             }
         }
     }

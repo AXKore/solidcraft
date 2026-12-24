@@ -448,6 +448,7 @@ pub(crate) fn update_changed(app: &mut SolveApp) {
     if changed.is_empty() || app.file_load.room() == 0 {
         return;
     }
+    crate::agent_chat::invalidate_dedicated_lock_cache(app);
     read_unasked(app, changed);
 }
 

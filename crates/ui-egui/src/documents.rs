@@ -401,6 +401,8 @@ pub struct Documents {
     /// Recently active tab ids, oldest first and current last, so `document.close` returns to
     /// the previously active tab instead of jumping to a neighbour.
     recent_tabs: Vec<u64>,
+    /// Cached dedicated-assistant linked subtrees and disk-link stamps (#25499).
+    pub(crate) dedicated_lock_cache: std::cell::RefCell<crate::agent_chat::DedicatedLockCache>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]

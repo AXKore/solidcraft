@@ -156,6 +156,12 @@ pub(crate) fn post_design_saved_for(
     disk: Option<solidcraft_engine::io::design_lock::FileStamp>,
     previous: Option<String>,
 ) {
+    if let Some(saved) = path.as_deref() {
+        crate::agent_chat::invalidate_dedicated_lock_cache_path(app, saved);
+    }
+    if let Some(prev) = previous.as_deref() {
+        crate::agent_chat::invalidate_dedicated_lock_cache_path(app, prev);
+    }
     let watch = app.design_watch;
     if watch.subscribed() {
         // A design opened since the last comparison is reported first, so its save never comes before
@@ -364,9 +370,18 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
     let was_empty = fit_command && !shows_only && history_may_fit && app.session.world_state().is_ok_and(|world| world.bodies.is_empty());
     app.docs.camera_recalled = false;
     let r = app.run(id, params);
-    // Update Links in a part edited in place reads the assembly around it too, as its button does.
-    if r.is_ok() && is_command(Some(id), "component.update_links") && app.edit_in_place.active.is_some() {
-        crate::edit_in_place::refresh(app);
+    // Link/file mutations may observe or write external edits to unopen linked designs, and Update
+    // Links in a part edited in place reads the assembly around it too, as its button does.
+    if r.is_ok()
+        && (is_command(Some(id), "component.update_links")
+            || is_command(Some(id), "file.move")
+            || is_command(Some(id), "file.trash")
+            || is_command(Some(id), "assembly.propagate"))
+    {
+        crate::agent_chat::invalidate_dedicated_lock_cache(app);
+        if is_command(Some(id), "component.update_links") && app.edit_in_place.active.is_some() {
+            crate::edit_in_place::refresh(app);
+        }
     }
     if r.is_ok()
         && was_empty
@@ -2623,10 +2638,10 @@ pub(crate) struct BackgroundContext<'a> {
     pub(crate) start_page: bool,
     pub(crate) open_paths: Vec<String>,
     pub(crate) inspection_versions: &'a mut std::collections::BTreeMap<(u64, String), usize>,
-    pub(crate) lock_info: crate::agent_chat::BackgroundLockInfo,
     pub(crate) saved_events: Vec<BackgroundSavedEvent>,
     pub(crate) saved_recent_paths: Vec<String>,
     pub(crate) revoked_plugins: Vec<String>,
+    pub(crate) invalidate_dedicated_lock_cache: bool,
     /// While an agent's batch runs on this tab: the answers of the readings it starts with,
     /// computed ahead on a copy ([`crate::control_job::ReadAnswers`]), which those steps take
     /// rather than computing them on the window thread.
@@ -2985,6 +3000,9 @@ fn execute_background(
                 if let Some(path) = session.path.clone() {
                     bg.saved_recent_paths.push(path);
                 }
+            }
+            if matches!(id, "component.update_links" | "file.move" | "file.trash" | "assembly.propagate") {
+                bg.invalidate_dedicated_lock_cache = true;
             }
             if id == "view.fit" {
                 fit_background_camera(session, cam, bg.view_fov);

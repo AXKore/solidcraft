@@ -2392,7 +2392,11 @@ impl SolveApp {
         saved_events: Vec<crate::control::BackgroundSavedEvent>,
         saved_recent_paths: Vec<String>,
         revoked_plugins: Vec<String>,
+        invalidate_dedicated_lock_cache: bool,
     ) {
+        if invalidate_dedicated_lock_cache {
+            crate::agent_chat::invalidate_dedicated_lock_cache(self);
+        }
         if !saved_events.is_empty() || !saved_recent_paths.is_empty() {
             crate::control::post_background_saved(self, saved_events, saved_recent_paths);
         }
@@ -2420,70 +2424,13 @@ impl SolveApp {
         if !any_active {
             return;
         }
-        let (open_documents, shown_document_id, open_paths) = self.snapshot_background_docs();
-        let viewport_dark = self.viewport_dark();
-        let show_grid = self.ui.show_grid;
-        let view_fov = self.view_fov();
-        let has_gpu = self.viewport.gpu.is_some();
-        let custom_titlebar = self.custom_titlebar;
-        let persist_design_present = self.services.persist_design.is_some();
-        let start_page = self.home.open;
         let mut need_repaint = false;
         let mut need_poll_repaint = false;
-        let lock_info = crate::agent_chat::background_lock_info(self);
-        // Recheck linked-hierarchy reservations immediately before applying any finished
-        // background worker result so an interactive hold (e.g. a parent sketch) opened after
-        // admission prevents the worker result from committing.
-        let mut reserved_before_apply: std::collections::BTreeMap<u64, String> = std::collections::BTreeMap::new();
-        for idx in 0..self.docs.count() {
-            if idx == self.docs.active {
-                continue;
-            }
-            let Some(slot) = self.docs.slot(idx) else { continue };
-            let Some(job) = slot.jobs.chat_jobs.job.as_ref() else { continue };
-            if !is_read_only_call(&job.req.method, &job.req.params)
-                && let Some(reason) = crate::documents::linked_hierarchy_reserved(self, slot.tab, job.req.chat_turn.as_ref())
-            {
-                reserved_before_apply.insert(slot.tab, reason);
-            }
-        }
         let mut check_idle_release = false;
-        let (saved_events, saved_recent_paths, revoked_plugins) = {
-            let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, frame_watch, .. } = self;
-            let active_dedicated = docs.active_dedicated_chat;
-            let viewing_dedicated = docs.viewing_dedicated;
-            let mut lent = if preferences.agent_shared_session { docs.lend_background_dedicated() } else { Vec::new() };
-            let (background_slots, parked_main, parked_dedicated) = docs.background_shared_and_active_dedicated_mut();
-            let (mut shared_chat, mut tab_dedicated) = if !preferences.agent_shared_session {
-                (None, None)
-            } else if active_dedicated && viewing_dedicated {
-                (parked_main, Some(agent_chat))
-            } else {
-                (Some(agent_chat), parked_dedicated)
-            };
-            let mut bg = crate::control::BackgroundContext {
-                preferences,
-                policy,
-                keymap,
-                viewport_dark,
-                show_grid,
-                view_fov,
-                has_gpu,
-                help_gpu: help.gpu.as_deref(),
-                custom_titlebar,
-                persist_design_present,
-                open_documents,
-                shown_document_id,
-                start_page,
-                open_paths,
-                inspection_versions: &mut plugins.inspection_versions,
-                lock_info,
-                saved_events: Vec::new(),
-                saved_recent_paths: Vec::new(),
-                revoked_plugins: Vec::new(),
-                read_answers: None,
-            };
-            for slot in background_slots {
+        let mut ready_tabs: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+        {
+            let SolveApp { docs, preferences, plugins, .. } = self;
+            for slot in docs.background_mut() {
                 if !slot.jobs.chat_jobs.answering.is_empty() {
                     let mut i = 0;
                     while i < slot.jobs.chat_jobs.answering.len() {
@@ -2496,7 +2443,7 @@ impl SolveApp {
                         match slot.jobs.chat_jobs.answering.get(i).and_then(ControlJob::poll).or_else(|| cancelled.then_some(None)) {
                             Some(reply) => {
                                 let job = slot.jobs.chat_jobs.answering.remove(i);
-                                answered_on(&mut slot.session, bg.inspection_versions, bg.preferences, job, reply);
+                                answered_on(&mut slot.session, &mut plugins.inspection_versions, preferences, job, reply);
                                 need_repaint = true;
                                 check_idle_release = true;
                             }
@@ -2525,6 +2472,88 @@ impl SolveApp {
                     need_poll_repaint = true;
                     continue;
                 }
+                ready_tabs.insert(slot.tab);
+            }
+        }
+        if ready_tabs.is_empty() {
+            if check_idle_release {
+                crate::documents::release_idle_background_forms(self);
+            }
+            if need_repaint {
+                ctx.request_repaint();
+            } else if need_poll_repaint {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            return;
+        }
+        let (open_documents, shown_document_id, open_paths) = self.snapshot_background_docs();
+        let viewport_dark = self.viewport_dark();
+        let show_grid = self.ui.show_grid;
+        let view_fov = self.view_fov();
+        let has_gpu = self.viewport.gpu.is_some();
+        let custom_titlebar = self.custom_titlebar;
+        let persist_design_present = self.services.persist_design.is_some();
+        let start_page = self.home.open;
+        // Recheck linked-hierarchy reservations immediately before applying any finished
+        // background worker result so an interactive hold (e.g. a parent sketch) opened after
+        // admission prevents the worker result from committing.
+        let mut reserved_before_apply: std::collections::BTreeMap<u64, String> = std::collections::BTreeMap::new();
+        let mut need_lock_info = false;
+        for idx in 0..self.docs.count() {
+            if idx == self.docs.active {
+                continue;
+            }
+            let Some(slot) = self.docs.slot(idx) else { continue };
+            if !ready_tabs.contains(&slot.tab) {
+                continue;
+            }
+            let Some(job) = slot.jobs.chat_jobs.job.as_ref() else { continue };
+            let mutating = !is_read_only_call(&job.req.method, &job.req.params);
+            need_lock_info |= mutating || matches!(job.work, Work::Plugin { .. });
+            if mutating && let Some(reason) = crate::documents::linked_hierarchy_reserved(self, slot.tab, job.req.chat_turn.as_ref()) {
+                reserved_before_apply.insert(slot.tab, reason);
+            }
+        }
+        let lock_info = need_lock_info.then(|| crate::agent_chat::background_lock_info(self));
+        let (saved_events, saved_recent_paths, revoked_plugins, invalidate_lock_cache) = {
+            let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, frame_watch, .. } = self;
+            let active_dedicated = docs.active_dedicated_chat;
+            let viewing_dedicated = docs.viewing_dedicated;
+            let mut lent = if preferences.agent_shared_session { docs.lend_background_dedicated() } else { Vec::new() };
+            let (background_slots, parked_main, parked_dedicated) = docs.background_shared_and_active_dedicated_mut();
+            let (mut shared_chat, mut tab_dedicated) = if !preferences.agent_shared_session {
+                (None, None)
+            } else if active_dedicated && viewing_dedicated {
+                (parked_main, Some(agent_chat))
+            } else {
+                (Some(agent_chat), parked_dedicated)
+            };
+            let mut bg = crate::control::BackgroundContext {
+                preferences,
+                policy,
+                keymap,
+                viewport_dark,
+                show_grid,
+                view_fov,
+                has_gpu,
+                help_gpu: help.gpu.as_deref(),
+                custom_titlebar,
+                persist_design_present,
+                open_documents,
+                shown_document_id,
+                start_page,
+                open_paths,
+                inspection_versions: &mut plugins.inspection_versions,
+                saved_events: Vec::new(),
+                saved_recent_paths: Vec::new(),
+                revoked_plugins: Vec::new(),
+                invalidate_dedicated_lock_cache: false,
+                read_answers: None,
+            };
+            for slot in background_slots {
+                if !ready_tabs.contains(&slot.tab) {
+                    continue;
+                }
                 let Some(job) = slot.jobs.chat_jobs.job.take() else { continue };
                 need_repaint = true;
                 check_idle_release = true;
@@ -2545,7 +2574,9 @@ impl SolveApp {
                     }
                     // A Dedicated assistant may have locked this tab while the plugin ran: its
                     // commands are refused here as any other write is.
-                    if let Some(error) = crate::agent_chat::check_background_slot_lock(&bg.lock_info, slot, from_main) {
+                    if let Some(info) = lock_info.as_ref()
+                        && let Some(error) = crate::agent_chat::check_background_slot_lock(info, slot, from_main)
+                    {
                         let _ = job.req.reply.send(json!({"ok": false, "error": error}));
                         continue;
                     }
@@ -2652,7 +2683,9 @@ impl SolveApp {
                         let _ = job.req.reply.send(json!({"ok": false, "error": reason}));
                         continue;
                     }
-                    if let Some(error) = crate::agent_chat::check_background_slot_lock(&bg.lock_info, slot, from_main) {
+                    if let Some(info) = lock_info.as_ref()
+                        && let Some(error) = crate::agent_chat::check_background_slot_lock(info, slot, from_main)
+                    {
                         let _ = job.req.reply.send(json!({"ok": false, "error": error}));
                         continue;
                     }
@@ -2671,9 +2704,9 @@ impl SolveApp {
                 let _ = job.req.reply.send(reply);
             }
             docs.return_lent_dedicated(lent);
-            (bg.saved_events, bg.saved_recent_paths, bg.revoked_plugins)
+            (bg.saved_events, bg.saved_recent_paths, bg.revoked_plugins, bg.invalidate_dedicated_lock_cache)
         };
-        self.finish_background_effects(saved_events, saved_recent_paths, revoked_plugins);
+        self.finish_background_effects(saved_events, saved_recent_paths, revoked_plugins, invalidate_lock_cache);
         if check_idle_release {
             crate::documents::release_idle_background_forms(self);
         }
@@ -2732,7 +2765,7 @@ impl SolveApp {
         let mut check_idle_release = false;
         // A request waits for its design's checks: a frame looks at them again soon.
         let mut checks_running = false;
-        let (saved_events, saved_recent_paths, revoked_plugins) = {
+        let (saved_events, saved_recent_paths, revoked_plugins, invalidate_lock_cache) = {
             let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, frame_watch, .. } = self;
             let active_dedicated = docs.active_dedicated_chat;
             let viewing_dedicated = docs.viewing_dedicated;
@@ -2761,10 +2794,10 @@ impl SolveApp {
                 start_page,
                 open_paths,
                 inspection_versions: &mut plugins.inspection_versions,
-                lock_info,
                 saved_events: Vec::new(),
                 saved_recent_paths: Vec::new(),
                 revoked_plugins: Vec::new(),
+                invalidate_dedicated_lock_cache: false,
                 read_answers: None,
             };
             for slot in background_slots {
@@ -2829,7 +2862,7 @@ impl SolveApp {
                         .and_then(|c| c.active_turn())
                         .is_some_and(|t| req.chat_turn.as_ref().is_some_and(|rt| Arc::ptr_eq(&t, rt)));
                     if !is_read_only_call(&req.method, &req.params)
-                        && let Some(error) = crate::agent_chat::check_background_slot_lock(&bg.lock_info, slot, from_main)
+                        && let Some(error) = crate::agent_chat::check_background_slot_lock(&lock_info, slot, from_main)
                     {
                         let _ = req.reply.send(json!({"ok": false, "error": error}));
                         continue;
@@ -2861,9 +2894,9 @@ impl SolveApp {
                 }
             }
             docs.return_lent_dedicated(lent);
-            (bg.saved_events, bg.saved_recent_paths, bg.revoked_plugins)
+            (bg.saved_events, bg.saved_recent_paths, bg.revoked_plugins, bg.invalidate_dedicated_lock_cache)
         };
-        self.finish_background_effects(saved_events, saved_recent_paths, revoked_plugins);
+        self.finish_background_effects(saved_events, saved_recent_paths, revoked_plugins, invalidate_lock_cache);
         if check_idle_release {
             crate::documents::release_idle_background_forms(self);
         }
@@ -2894,8 +2927,7 @@ impl SolveApp {
         let apply_off_thread = self.apply_off_thread;
         #[cfg(test)]
         let apply_gate = self.apply_gate.clone();
-        let lock_info = crate::agent_chat::background_lock_info(self);
-        let (saved_events, saved_recent_paths, revoked_plugins) = {
+        let (saved_events, saved_recent_paths, revoked_plugins, invalidate_lock_cache) = {
             let SolveApp { docs, preferences, policy, keymap, help, plugins, .. } = self;
             let Some(slot) = docs.slot_for_tab_mut(tab_id) else {
                 let _ = req.reply.send(json!({"ok": false, "error": "no open design matches `document` (document.list names the open designs)"}));
@@ -2929,10 +2961,10 @@ impl SolveApp {
                 start_page,
                 open_paths,
                 inspection_versions: &mut plugins.inspection_versions,
-                lock_info,
                 saved_events: Vec::new(),
                 saved_recent_paths: Vec::new(),
                 revoked_plugins: Vec::new(),
+                invalidate_dedicated_lock_cache: false,
                 read_answers: None,
             };
             if let Some(req) = offload_background_chat_control(
@@ -2948,9 +2980,9 @@ impl SolveApp {
                 let reply = crate::control::handle_background_slot(slot, &mut bg, None, &req);
                 let _ = req.reply.send(reply);
             }
-            (bg.saved_events, bg.saved_recent_paths, bg.revoked_plugins)
+            (bg.saved_events, bg.saved_recent_paths, bg.revoked_plugins, bg.invalidate_dedicated_lock_cache)
         };
-        self.finish_background_effects(saved_events, saved_recent_paths, revoked_plugins);
+        self.finish_background_effects(saved_events, saved_recent_paths, revoked_plugins, invalidate_lock_cache);
         crate::documents::release_background_forms_for_tab(self, tab_id);
         ctx.request_repaint();
     }

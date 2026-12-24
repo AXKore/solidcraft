@@ -14317,3 +14317,395 @@ fn two_owners_isolate_relative_links_and_network_path_alias_in_shared_cache() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dedicated_lock_cache_reuses_snapshot_and_disk_links_across_repeated_lookups() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-ded-lock-cache-hit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let grand1_path = dir.join("grand1.solidcraft");
+    let grand2_path = dir.join("grand2.solidcraft");
+    let sub_path = dir.join("unopen_sub.solidcraft");
+
+    for (name, path) in [("Grand1", &grand1_path), ("Grand2", &grand2_path)] {
+        let mut s = solidcraft_engine::Session::default();
+        s.doc_mut().name = name.into();
+        s.execute("solid.box", &boxed(0.0)["params"]).unwrap();
+        s.execute("file.save_as", &json!({"path": path})).unwrap();
+    }
+    let mut sub = solidcraft_engine::Session::default();
+    sub.doc_mut().name = "UnopenSub".into();
+    sub.execute("component.insert_design", &json!({"path": grand1_path})).unwrap();
+    sub.execute("file.save_as", &json!({"path": sub_path})).unwrap();
+
+    let (mut app, _script, _ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    app.session.doc_mut().name = "MainTab".into();
+
+    let mut grand1_sess = solidcraft_engine::Session::default();
+    grand1_sess.execute("doc.open", &json!({"path": grand1_path})).unwrap();
+    crate::documents::open_tab(&mut app, grand1_sess).unwrap();
+    let grand1_tab = app.docs.active_tab();
+
+    let mut top = solidcraft_engine::Session::default();
+    top.doc_mut().name = "TopAsm".into();
+    top.execute("component.insert_design", &json!({"path": sub_path})).unwrap();
+    crate::documents::open_tab(&mut app, top).unwrap();
+    open_dedicated_chat(&mut app, None);
+    crate::documents::switch(&mut app, 0);
+
+    invalidate_dedicated_lock_cache(&app);
+    reset_dedicated_lock_cache_stats(&app);
+
+    let info = background_lock_info(&app);
+    let grand1_slot = app.docs.slot_for_tab(grand1_tab).unwrap();
+    assert!(check_background_slot_lock(&info, grand1_slot, true).is_some_and(|e| e.contains("TopAsm")));
+    assert_eq!(dedicated_lock_cache_stats(&app), (1, 1), "first lookup builds snapshot and reads unopen subassembly once");
+
+    // Repeated lookups and tab switches without structural changes must not rebuild or touch disk.
+    for _ in 0..4 {
+        let _ = background_lock_info(&app);
+        let ctx = LockContext::from_app(&app, app.docs.current_tab(), &app.session, None);
+        assert_eq!(ctx.subtrees().len(), 1);
+        assert!(!dedicated_locked_paths(&app).is_empty());
+    }
+    crate::documents::switch(&mut app, 1);
+    let _ = background_lock_info(&app);
+    crate::documents::switch(&mut app, 0);
+    let _ = background_lock_info(&app);
+    assert_eq!(dedicated_lock_cache_stats(&app), (1, 1), "repeated lookups and tab switches must hit cache with 0 disk reads");
+
+    // Opening an unrelated tab invalidates the tab snapshot, but unchanged unopen `.solidcraft`
+    // files must still hit the `(len, modified)` disk-link cache without re-reading the file.
+    let mut extra = solidcraft_engine::Session::default();
+    extra.doc_mut().name = "Unrelated".into();
+    crate::documents::open_tab(&mut app, extra).unwrap();
+    crate::documents::switch(&mut app, 0);
+    let info_after_open = background_lock_info(&app);
+    let grand1_slot = app.docs.slot_for_tab(grand1_tab).unwrap();
+    assert!(check_background_slot_lock(&info_after_open, grand1_slot, true).is_some_and(|e| e.contains("TopAsm")));
+    assert_eq!(dedicated_lock_cache_stats(&app), (2, 1), "unrelated tab open rebuilds snapshot once with 0 extra disk reads");
+
+    // Updating the unopen subassembly on disk and invalidating its path forces a re-read and picks up Grand2.
+    sub.execute("component.insert_design", &json!({"path": grand2_path})).unwrap();
+    sub.execute("file.save_as", &json!({"path": sub_path})).unwrap();
+    invalidate_dedicated_lock_cache_path(&app, &sub_path.to_string_lossy());
+    let locked = dedicated_locked_paths(&app);
+    assert!(
+        locked.iter().any(|p| crate::documents::same_path(p, &grand2_path.to_string_lossy())),
+        "invalidating modified unopen subassembly must pick up newly linked Grand2"
+    );
+    assert_eq!(dedicated_lock_cache_stats(&app), (3, 2));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dedicated_lock_cache_invalidates_on_link_change_tab_lifecycle_and_dedicated_toggle() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-ded-lock-cache-inval-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let part_a_path = dir.join("part_a.solidcraft");
+    let part_b_path = dir.join("part_b.solidcraft");
+
+    for (name, path) in [("PartA", &part_a_path), ("PartB", &part_b_path)] {
+        let mut s = solidcraft_engine::Session::default();
+        s.doc_mut().name = name.into();
+        s.execute("solid.box", &boxed(0.0)["params"]).unwrap();
+        s.execute("file.save_as", &json!({"path": path})).unwrap();
+    }
+
+    let (mut app, _script, _ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    app.session.doc_mut().name = "MainTab".into();
+
+    let mut sess_a = solidcraft_engine::Session::default();
+    sess_a.execute("doc.open", &json!({"path": part_a_path})).unwrap();
+    crate::documents::open_tab(&mut app, sess_a).unwrap();
+    let tab_a = app.docs.active_tab();
+
+    let mut sess_b = solidcraft_engine::Session::default();
+    sess_b.execute("doc.open", &json!({"path": part_b_path})).unwrap();
+    crate::documents::open_tab(&mut app, sess_b).unwrap();
+    let tab_b = app.docs.active_tab();
+
+    let mut asm = solidcraft_engine::Session::default();
+    asm.doc_mut().name = "AsmOwner".into();
+    asm.execute("component.insert_design", &json!({"path": part_a_path})).unwrap();
+    crate::documents::open_tab(&mut app, asm).unwrap();
+    let asm_tab = app.docs.active_tab();
+    open_dedicated_chat(&mut app, None);
+    crate::documents::switch(&mut app, 0);
+
+    invalidate_dedicated_lock_cache(&app);
+    reset_dedicated_lock_cache_stats(&app);
+
+    let info1 = background_lock_info(&app);
+    assert!(check_background_slot_lock(&info1, app.docs.slot_for_tab(tab_a).unwrap(), true).is_some());
+    assert!(check_background_slot_lock(&info1, app.docs.slot_for_tab(tab_b).unwrap(), true).is_none());
+    assert_eq!(dedicated_lock_cache_stats(&app).0, 1);
+
+    // Mutate `doc.links` on AsmOwner to link PartB as well: cache must invalidate automatically.
+    app.docs.slot_for_tab_mut(asm_tab).unwrap().session.execute("component.insert_design", &json!({"path": part_b_path})).unwrap();
+    let info2 = background_lock_info(&app);
+    assert!(check_background_slot_lock(&info2, app.docs.slot_for_tab(tab_b).unwrap(), true).is_some_and(|e| e.contains("AsmOwner")));
+    assert_eq!(dedicated_lock_cache_stats(&app).0, 2);
+
+    // Close PartB tab: cache must invalidate immediately and drop PartB from `locked_tabs`.
+    let tab_b_idx = app.docs.tab_index(tab_b).unwrap();
+    crate::documents::close(&mut app, tab_b_idx, true);
+    let info3 = background_lock_info(&app);
+    assert!(!info3.locked_tabs.contains_key(&tab_b));
+    assert!(info3.locked_tabs.contains_key(&tab_a));
+    assert_eq!(dedicated_lock_cache_stats(&app).0, 3);
+
+    // Close AsmOwner's dedicated assistant: PartA must be unlocked immediately.
+    let asm_idx = app.docs.tab_index(asm_tab).unwrap();
+    crate::documents::switch(&mut app, asm_idx);
+    close_dedicated_chat(&mut app);
+    crate::documents::switch(&mut app, 0);
+    let info4 = background_lock_info(&app);
+    assert!(check_background_slot_lock(&info4, app.docs.slot_for_tab(tab_a).unwrap(), true).is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn poll_background_chat_jobs_and_read_only_requests_skip_lock_rebuild_until_finish() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-ded-poll-skip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let grand_path = dir.join("grand.solidcraft");
+    let sub_path = dir.join("unopen_sub.solidcraft");
+
+    let mut grand = solidcraft_engine::Session::default();
+    grand.doc_mut().name = "GrandPart".into();
+    grand.execute("solid.box", &boxed(0.0)["params"]).unwrap();
+    grand.execute("file.save_as", &json!({"path": grand_path})).unwrap();
+
+    let mut sub = solidcraft_engine::Session::default();
+    sub.doc_mut().name = "UnopenSub".into();
+    sub.execute("component.insert_design", &json!({"path": grand_path})).unwrap();
+    sub.execute("file.save_as", &json!({"path": sub_path})).unwrap();
+
+    let (mut app, script, ctx) = app_with_script();
+    app.home.open = false;
+    app.preferences.agent_shared_session = true;
+    app.preferences.agent_off_thread = true;
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.session.doc_mut().name = "MainTab".into();
+
+    let mut grand_sess = solidcraft_engine::Session::default();
+    grand_sess.execute("doc.open", &json!({"path": grand_path})).unwrap();
+    crate::documents::open_tab(&mut app, grand_sess).unwrap();
+    let grand_tab = app.docs.active_tab();
+
+    let mut top = solidcraft_engine::Session::default();
+    top.doc_mut().name = "TopAsm".into();
+    top.execute("component.insert_design", &json!({"path": sub_path})).unwrap();
+    crate::documents::open_tab(&mut app, top).unwrap();
+    let top_tab = app.docs.active_tab();
+
+    crate::documents::switch(&mut app, 0);
+    send(&mut app, &ctx, "edit grand part from main".into());
+    let main_turn = app.agent_chat.active_turn();
+    assert!(main_turn.is_some());
+
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+    app.apply_off_thread = Some(std::time::Duration::ZERO);
+    app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate_rx)));
+
+    let (mut req, reply_rx) = ControlRequest::new("engine.execute", boxed(50.0));
+    req.chat_turn = main_turn;
+    app.docs.slot_for_tab_mut(grand_tab).unwrap().jobs.chat_jobs.held.push_back(req);
+    app.drain_background_chat_jobs(&ctx);
+    assert!(app.docs.slot_for_tab(grand_tab).unwrap().jobs.chat_jobs.job.is_some(), "job should be computing off-thread");
+
+    // Lock TopAsm's subtree (including GrandPart via UnopenSub) while Main's background worker is in flight.
+    open_dedicated_behind(&mut app, top_tab, None).unwrap();
+    invalidate_dedicated_lock_cache(&app);
+    reset_dedicated_lock_cache_stats(&app);
+
+    // Polling while the background job is still computing must not build lock info or read disk.
+    for _ in 0..5 {
+        app.poll_control_jobs(&ctx);
+    }
+    assert_eq!(dedicated_lock_cache_stats(&app), (0, 0), "in-flight background job must not trigger background_lock_info");
+
+    // Read-only background control requests must also avoid building background_lock_info.
+    let (ro_req, ro_reply) = ControlRequest::new("document.revision", json!({}));
+    app.run_background_control_request(&ctx, grand_tab, ro_req);
+    let ro_res = ro_reply.try_recv().expect("read-only background control request should reply");
+    assert_eq!(ro_res["ok"], true, "{ro_res}");
+    assert_eq!(dedicated_lock_cache_stats(&app), (0, 0), "read-only background control request must not trigger background_lock_info");
+
+    // Releasing the worker must enforce the dedicated write lock before applying.
+    let _ = gate_tx.send(());
+    app.apply_gate = None;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let res = loop {
+        app.poll_control_jobs(&ctx);
+        if let Ok(reply) = reply_rx.try_recv() {
+            break reply;
+        }
+        assert!(std::time::Instant::now() < deadline, "background job did not finish");
+        std::thread::yield_now();
+    };
+    assert_eq!(res["ok"], false, "dedicated write lock must refuse Main worker on apply: {res}");
+    assert!(res["error"].as_str().is_some_and(|e| e.contains("TopAsm")), "{res}");
+    assert_eq!(dedicated_lock_cache_stats(&app), (1, 1), "lock info built once when finished job applies");
+
+    ended(&script, "");
+    poll(&mut app, &ctx);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn idle_poll_background_chats_skips_lock_context_when_tools_rx_empty() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-ded-idle-poll-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let part_path = dir.join("part.solidcraft");
+    let sub_path = dir.join("unopen_sub.solidcraft");
+
+    let mut part = solidcraft_engine::Session::default();
+    part.execute("solid.box", &boxed(0.0)["params"]).unwrap();
+    part.execute("file.save_as", &json!({"path": part_path})).unwrap();
+
+    let mut sub = solidcraft_engine::Session::default();
+    sub.execute("component.insert_design", &json!({"path": part_path})).unwrap();
+    sub.execute("file.save_as", &json!({"path": sub_path})).unwrap();
+
+    let (mut app, _script, ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    app.session.doc_mut().name = "MainTab".into();
+
+    let mut asm = solidcraft_engine::Session::default();
+    asm.doc_mut().name = "BgDedicated".into();
+    asm.execute("component.insert_design", &json!({"path": sub_path})).unwrap();
+    crate::documents::open_tab(&mut app, asm).unwrap();
+    open_dedicated_chat(&mut app, None);
+    let (_bg_tx, bg_rx) = channel();
+    app.agent_chat.tools_rx = Some(bg_rx);
+    crate::documents::switch(&mut app, 0);
+
+    invalidate_dedicated_lock_cache(&app);
+    reset_dedicated_lock_cache_stats(&app);
+
+    for _ in 0..5 {
+        poll(&mut app, &ctx);
+    }
+    assert_eq!(dedicated_lock_cache_stats(&app), (0, 0), "idle poll with empty tools_rx must not construct LockContext or read unopen links");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dedicated_lock_cache_isolates_vfs_scope_and_network_policy() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-ded-vfs-scope-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let design_dir = dir.join("designs");
+    let other_dir = dir.join("other");
+    std::fs::create_dir_all(&design_dir).unwrap();
+    std::fs::create_dir_all(&other_dir).unwrap();
+
+    let grand_path = design_dir.join("grand.solidcraft");
+    let sub_path = design_dir.join("unopen_sub.solidcraft");
+
+    let mut grand = solidcraft_engine::Session::default();
+    grand.doc_mut().name = "GrandPart".into();
+    grand.execute("solid.box", &boxed(0.0)["params"]).unwrap();
+    grand.execute("file.save_as", &json!({"path": grand_path})).unwrap();
+
+    let mut sub = solidcraft_engine::Session::default();
+    sub.doc_mut().name = "UnopenSub".into();
+    sub.execute("component.insert_design", &json!({"path": grand_path})).unwrap();
+    sub.execute("file.save_as", &json!({"path": sub_path})).unwrap();
+
+    let (mut app, _script, _ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    app.session.doc_mut().name = "MainTab".into();
+
+    let mut top = solidcraft_engine::Session::default();
+    top.doc_mut().name = "TopAsm".into();
+    top.execute("component.insert_design", &json!({"path": sub_path})).unwrap();
+    crate::documents::open_tab(&mut app, top).unwrap();
+    open_dedicated_chat(&mut app, None);
+    crate::documents::switch(&mut app, 0);
+
+    invalidate_dedicated_lock_cache(&app);
+    reset_dedicated_lock_cache_stats(&app);
+
+    // Narrow scope excluding `design_dir`: cannot read unopen `unopen_sub.solidcraft` on disk.
+    let narrow = solidcraft_engine::io::vfs::PathScope::new([other_dir.clone()]);
+    let scoped_paths = solidcraft_engine::io::vfs::scoped(Some(narrow), || dedicated_locked_paths(&app));
+    assert!(
+        !scoped_paths.iter().any(|p| crate::documents::same_path(p, &grand_path.to_string_lossy())),
+        "narrow scope must not discover GrandPart through out-of-scope UnopenSub"
+    );
+    assert_eq!(dedicated_lock_cache_stats(&app), (1, 0));
+
+    // Unconfined lookup immediately afterward must NOT reuse the narrow-scope snapshot.
+    let unconfined_paths = dedicated_locked_paths(&app);
+    assert!(
+        unconfined_paths.iter().any(|p| crate::documents::same_path(p, &grand_path.to_string_lossy())),
+        "unconfined lookup must rebuild and discover GrandPart"
+    );
+    assert_eq!(dedicated_lock_cache_stats(&app), (2, 1));
+
+    // Repeating unconfined lookup hits cache.
+    let _ = background_lock_info(&app);
+    assert_eq!(dedicated_lock_cache_stats(&app), (2, 1));
+
+    // Running under `allowing_hosts` must miss the cached snapshot (distinct `allowed_hosts`),
+    // while still reusing the unchanged `(len, modified)` disk-link cache.
+    solidcraft_engine::io::vfs::allowing_hosts(&["example-host.local".to_string()], || {
+        let _ = background_lock_info(&app);
+    });
+    assert_eq!(dedicated_lock_cache_stats(&app), (3, 1));
+
+    // Exiting `allowing_hosts` restores the empty-hosts snapshot without re-reading unchanged disk files.
+    let _ = background_lock_info(&app);
+    assert_eq!(dedicated_lock_cache_stats(&app), (4, 1));
+
+    // Verify `DedicatedLockSnapshot::matches_app` rejects a changed `NetworkPolicy`.
+    let snap = cached_dedicated_snapshot(&app);
+    let current_scope = solidcraft_engine::io::vfs::current_scope();
+    let current_hosts = solidcraft_engine::io::vfs::current_allowed_hosts();
+    let current_policy = solidcraft_engine::io::vfs::network_policy();
+    assert!(snap.matches_app(&app, &current_scope, &current_policy, &current_hosts));
+    let other_policy = solidcraft_engine::io::vfs::NetworkPolicy { allow_all: !current_policy.allow_all, hosts: vec!["other.local".into()] };
+    assert!(!snap.matches_app(&app, &current_scope, &other_policy, &current_hosts));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pump_tools_does_not_drop_requests_when_target_tab_slot_missing() {
+    for (shared, dedicated) in [(true, false), (true, true), (false, false)] {
+        let (mut app, _script, ctx) = app_with_script();
+        app.preferences.agent_shared_session = shared;
+        app.agent_chat.dedicated = dedicated;
+        send(&mut app, &ctx, "work on missing tab".into());
+        if let Some(turn) = app.agent_chat.turn.as_mut() {
+            turn.target_tab = Some(999_999);
+        }
+        let (tx, rx) = channel();
+        app.agent_chat.tools_rx = Some(rx);
+        let (req, _reply) = ControlRequest::new("document.revision", json!({}));
+        tx.send(req).unwrap();
+
+        pump_tools(&mut app);
+
+        let rx = app.agent_chat.tools_rx.as_ref().expect("tools_rx remains attached");
+        assert!(
+            rx.try_recv().is_ok(),
+            "pump_tools must not drain/drop queued request when target slot is missing (shared={shared}, dedicated={dedicated})"
+        );
+    }
+}
