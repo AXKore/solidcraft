@@ -2870,6 +2870,9 @@ pub(crate) fn any_other_turn_busy_on_tab(app: &SolveApp, tab: u64, except_turn: 
 }
 
 pub(crate) fn set_dedicated_working_tab(app: &mut SolveApp, owner_tab: u64, working_tab: u64) {
+    if working_tab == 0 {
+        return;
+    }
     let Some(old_tab) = dedicated_working_tab(app, owner_tab) else { return };
     if old_tab == working_tab {
         if let Some(chat) = dedicated_chat_for_owner_mut(app, owner_tab)
@@ -3066,6 +3069,102 @@ pub(crate) fn tab_index_in_dedicated_subtree(app: &SolveApp, owner_tab: u64, ind
     let target_path =
         if index == app.docs.active { app.session.path.as_deref() } else { app.docs.slot(index).and_then(|s| s.session.path.as_deref()) };
     target_path.is_some_and(|p| sub.contains_path(p))
+}
+
+/// Check whether a detached incoming `slot` (`target_tab`, `target_session`) belongs to
+/// `owner_tab`'s dedicated subtree while `owner_tab` is still stored in `app`.
+pub(crate) fn slot_in_dedicated_subtree(app: &SolveApp, owner_tab: u64, target_tab: u64, target_session: &solidcraft_engine::Session) -> bool {
+    if target_tab == owner_tab && owner_tab != 0 {
+        return true;
+    }
+    let active_tab = app.docs.current_tab();
+    let mut open_tabs = Vec::with_capacity(app.docs.count() + 1);
+    open_tabs.push(OpenTabRef {
+        tab: active_tab,
+        document_id: app.session.document_id.clone(),
+        path: app.session.path.clone(),
+        name: crate::documents::tab_name(app, &app.session),
+        has_dedicated: app.docs.active_dedicated_chat,
+        links: session_design_links(&app.session),
+    });
+    for bg in app.docs.background_slots() {
+        if bg.tab != target_tab {
+            open_tabs.push(OpenTabRef {
+                tab: bg.tab,
+                document_id: bg.session.document_id.clone(),
+                path: bg.session.path.clone(),
+                name: crate::documents::tab_name(app, &bg.session),
+                has_dedicated: bg.dedicated_chat,
+                links: session_design_links(&bg.session),
+            });
+        }
+    }
+    if target_tab != active_tab {
+        open_tabs.push(OpenTabRef {
+            tab: target_tab,
+            document_id: target_session.document_id.clone(),
+            path: target_session.path.clone(),
+            name: crate::documents::tab_name(app, target_session),
+            has_dedicated: false,
+            links: session_design_links(target_session),
+        });
+    }
+    let subtrees = build_dedicated_subtrees(&open_tabs);
+    let Some(sub) = subtrees.iter().find(|s| s.owner_tab == owner_tab) else {
+        return false;
+    };
+    (target_tab != 0 && sub.contains_tab(target_tab)) || target_session.path.as_deref().is_some_and(|p| sub.contains_path(p))
+}
+
+/// Check whether `target_tab` / `target_session` belongs to a detached dedicated owner (`out`
+/// during `swap_in_shown`, while `out` is temporarily neither `app.session` nor in `docs.slots`).
+pub(crate) fn session_in_detached_dedicated_subtree(
+    app: &SolveApp,
+    owner_tab: u64,
+    owner_session: &solidcraft_engine::Session,
+    target_tab: u64,
+    target_session: &solidcraft_engine::Session,
+) -> bool {
+    if target_tab == owner_tab && owner_tab != 0 {
+        return true;
+    }
+    let active_tab = app.docs.current_tab();
+    let mut open_tabs = Vec::with_capacity(app.docs.count() + 1);
+    open_tabs.push(OpenTabRef {
+        tab: owner_tab,
+        document_id: owner_session.document_id.clone(),
+        path: owner_session.path.clone(),
+        name: crate::documents::tab_name(app, owner_session),
+        has_dedicated: true,
+        links: session_design_links(owner_session),
+    });
+    if active_tab != owner_tab {
+        open_tabs.push(OpenTabRef {
+            tab: active_tab,
+            document_id: app.session.document_id.clone(),
+            path: app.session.path.clone(),
+            name: crate::documents::tab_name(app, &app.session),
+            has_dedicated: false,
+            links: session_design_links(&app.session),
+        });
+    }
+    for slot in app.docs.background_slots() {
+        if slot.tab != owner_tab {
+            open_tabs.push(OpenTabRef {
+                tab: slot.tab,
+                document_id: slot.session.document_id.clone(),
+                path: slot.session.path.clone(),
+                name: crate::documents::tab_name(app, &slot.session),
+                has_dedicated: false,
+                links: session_design_links(&slot.session),
+            });
+        }
+    }
+    let subtrees = build_dedicated_subtrees(&open_tabs);
+    let Some(sub) = subtrees.iter().find(|s| s.owner_tab == owner_tab) else {
+        return false;
+    };
+    (target_tab != 0 && sub.contains_tab(target_tab)) || target_session.path.as_deref().is_some_and(|p| sub.contains_path(p))
 }
 
 pub(crate) fn check_dedicated_doc_open(app: &SolveApp, owner_tab: u64, params: &Value) -> Option<String> {
@@ -5394,6 +5493,15 @@ fn collect_linked_descendants_with_cache(
     (result, visited)
 }
 
+fn same_path_if_allowed(a: &str, b: &str, context: Option<&str>) -> bool {
+    if a == b {
+        return true;
+    }
+    solidcraft_engine::io::vfs::design_path_refusal(a, context).is_none()
+        && solidcraft_engine::io::vfs::design_path_refusal(b, context).is_none()
+        && solidcraft_engine::io::vfs::same_path_text(a, b)
+}
+
 #[derive(Clone)]
 struct DedicatedSubtree {
     owner_tab: u64,
@@ -5412,7 +5520,8 @@ impl DedicatedSubtree {
         if self.owner_key.as_ref().is_some_and(|ok| *ok == key) || self.descendant_keys.contains(&key) {
             return true;
         }
-        self.owner_path.as_deref().is_some_and(|p| crate::documents::same_path(p, path)) || self.descendant_paths.iter().any(|p| p == path)
+        self.owner_path.as_deref().is_some_and(|p| same_path_if_allowed(p, path, self.owner_path.as_deref()))
+            || self.descendant_paths.iter().any(|p| same_path_if_allowed(p, path, self.owner_path.as_deref()))
     }
 
     fn contains_tab(&self, tab: u64) -> bool {
@@ -5437,7 +5546,11 @@ fn build_dedicated_subtrees(open_tabs: &[OpenTabRef]) -> Vec<DedicatedSubtree> {
             }
             if let Some(p) = tab.path.as_deref() {
                 let key = cache.key(p, owner.path.as_deref());
-                if owner_key.as_ref().is_some_and(|ok| *ok == key) || descendant_keys.contains(&key) {
+                if owner_key.as_ref().is_some_and(|ok| *ok == key)
+                    || descendant_keys.contains(&key)
+                    || owner.path.as_deref().is_some_and(|op| same_path_if_allowed(op, p, owner.path.as_deref()))
+                    || descendant_paths.iter().any(|dp| same_path_if_allowed(dp, p, owner.path.as_deref()))
+                {
                     member_tabs.push(tab.tab);
                 }
             }
@@ -5637,7 +5750,15 @@ fn check_dedicated_confinement(
     let owner_tab = ctx.dedicated_owner_tab.unwrap_or(ctx.own_tab);
     let sub = ctx.subtree_for_owner(owner_tab);
     let base_path = working_session.path.as_deref().or_else(|| sub.and_then(|s| s.owner_path.as_deref()));
-    let tab_in_subtree = |tab_id: u64| -> bool { if let Some(sub) = sub { sub.contains_tab(tab_id) } else { tab_id == ctx.own_tab } };
+    let tab_in_subtree = |tab_id: u64| -> bool {
+        if let Some(sub) = sub {
+            sub.contains_tab(tab_id)
+                || ctx.open_tabs.iter().find(|t| t.tab == tab_id).and_then(|t| t.path.as_deref()).is_some_and(|p| sub.contains_path(p))
+                || (tab_id == ctx.own_tab && working_session.path.as_deref().is_some_and(|p| sub.contains_path(p)))
+        } else {
+            tab_id == ctx.own_tab
+        }
+    };
     let path_in_subtree = |path: &str| -> bool {
         let resolved = resolve_link_path(base_path, path);
         if let Some(sub) = sub {
@@ -5648,12 +5769,14 @@ fn check_dedicated_confinement(
     };
 
     if !tab_in_subtree(ctx.own_tab) {
+        log::warn!("dedicated confinement refused `{}` (owner_tab={owner_tab}, own_tab={}, check=own_tab)", req.method, ctx.own_tab);
         return Some(dedicated_confinement_refusal(&req.method));
     }
 
     for key in request_doc_keys(req) {
         let matched = ctx.open_tabs.iter().find(|t| LockContext::matches_tab(t, &key));
         if !matched.is_some_and(|t| tab_in_subtree(t.tab)) {
+            log::warn!("dedicated confinement refused `{}` (owner_tab={owner_tab}, own_tab={}, check=request_doc_keys)", req.method, ctx.own_tab);
             return Some(dedicated_confinement_refusal(&req.method));
         }
     }

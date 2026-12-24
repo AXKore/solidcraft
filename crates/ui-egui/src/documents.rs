@@ -903,7 +903,9 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
                     }
                 }
             } else if let Some(owner_tab) = dedicated_following_owner {
-                if let Some((target_tab, Some(turn))) = crate::agent_chat::merge_following_dedicated_turn(app, owner_tab, &mut slot.session, slot.tab)
+                if crate::agent_chat::slot_in_dedicated_subtree(app, owner_tab, slot.tab, &slot.session)
+                    && let Some((target_tab, Some(turn))) =
+                        crate::agent_chat::merge_following_dedicated_turn(app, owner_tab, &mut slot.session, slot.tab)
                 {
                     let take_held = |held: &mut std::collections::VecDeque<crate::control::ControlRequest>, out: &mut Vec<_>| {
                         let mut kept = std::collections::VecDeque::new();
@@ -1133,14 +1135,19 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
         if main_following || follow_targeted {
             crate::agent_chat::rebind_and_continue_in_document(app);
         } else if let Some(owner_tab) = dedicated_following_owner {
-            crate::agent_chat::rebind_following_dedicated_turn(app, owner_tab);
+            if crate::agent_chat::tab_index_in_dedicated_subtree(app, owner_tab, app.docs.active) {
+                crate::agent_chat::rebind_following_dedicated_turn(app, owner_tab);
+            }
             // Main changed design too: an idle Main drops the old design's picks and context.
             crate::agent_chat::continue_main_in_document(app);
         } else if out.dedicated_chat && out.agent_chat.following_document {
             // The Dedicated assistant that follows is the outgoing tab's own: it is in `out` until
-            // the caller puts it in that tab's place, so its turn is bound to the incoming tab here.
+            // the caller puts it in that tab's place, so its turn is bound to the incoming tab here
+            // only if that tab stays inside its subtree.
             let tab = app.docs.active_tab();
-            crate::agent_chat::rebind_dedicated_turn_on(&mut out.agent_chat, tab, &app.session);
+            if crate::agent_chat::session_in_detached_dedicated_subtree(app, out.tab, &out.session, tab, &app.session) {
+                crate::agent_chat::rebind_dedicated_turn_on(&mut out.agent_chat, tab, &app.session);
+            }
             crate::agent_chat::continue_main_in_document(app);
         } else if !app.docs.active_dedicated_chat && !app.agent_chat.has_active_turn() {
             crate::agent_chat::continue_in_document(app);
@@ -1283,10 +1290,10 @@ pub(crate) fn cycle_background(app: &mut SolveApp, forward: bool) {
         .as_ref()
         .and_then(|turn| crate::agent_chat::turn_target_tab(app, turn))
         .or_else(|| app.agent_chat.target_tab())
-        .unwrap_or_else(|| app.docs.current_tab());
+        .unwrap_or_else(|| app.docs.active_tab());
     let current_idx = (0..n).find(|&idx| tab_for_index(app, idx) == Some(origin_tab)).unwrap_or(app.docs.active);
     let next_idx = if forward { (current_idx + 1) % n } else { (current_idx + n - 1) % n };
-    let Some(tab_id) = tab_for_index(app, next_idx) else {
+    let Some(tab_id) = tab_id_at_index(app, next_idx) else {
         return;
     };
     if let Some(turn) = tool_turn.as_ref() {
@@ -2962,10 +2969,10 @@ pub(crate) fn reuse_path_read_only(app: &mut SolveApp, path: &str, read_only: bo
         .as_ref()
         .and_then(|turn| crate::agent_chat::turn_target_tab(app, turn))
         .or_else(|| app.agent_chat.target_tab())
-        .unwrap_or_else(|| app.docs.current_tab());
-    let target_tab = tab_for_index(app, index);
+        .unwrap_or_else(|| app.docs.active_tab());
+    let target_tab = tab_id_at_index(app, index);
     if from_assistant && let Some(owner_tab) = crate::agent_chat::active_tool_caller_dedicated_owner(app) {
-        if index != app.docs.active && !crate::agent_chat::tab_index_in_dedicated_subtree(app, owner_tab, index) {
+        if !crate::agent_chat::tab_index_in_dedicated_subtree(app, owner_tab, index) {
             return Err(crate::agent_chat::dedicated_confinement_refusal("doc.open"));
         }
         if !app.preferences.agent_follow_opened_tabs
@@ -3430,8 +3437,8 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
         .as_ref()
         .and_then(|turn| crate::agent_chat::turn_target_tab(app, turn))
         .or_else(|| app.agent_chat.target_tab())
-        .unwrap_or_else(|| app.docs.current_tab());
-    let target_tab = tab_for_index(app, at);
+        .unwrap_or_else(|| app.docs.active_tab());
+    let target_tab = tab_id_at_index(app, at);
     if from_assistant && !app.preferences.agent_shared_session && target_tab != Some(origin_tab) {
         return Err(ALREADY_OPEN_IN_OTHER_TAB_ERR.into());
     }
