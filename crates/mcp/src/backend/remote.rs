@@ -216,6 +216,7 @@ impl Remote {
                 || method == "assistant.send"
                 || method == "assistant.stop"
                 || method == "assistant.reset"
+                || method == "assistant.switch"
                 || method == "assistant.close"
                 || (method == "ui.documents" && params.get("action").and_then(Value::as_str).is_some()),
             read_only,

@@ -54,6 +54,9 @@ pub struct DocSlot {
     /// Whether `agent_chat` holds this background tab's own dedicated assistant while
     /// `agent_shared_session` is enabled (#25499).
     pub(crate) dedicated_chat: bool,
+    /// Whether this background tab's open dedicated assistant has temporarily yielded its write
+    /// lock back to Main (`assistant.switch { conversation: "main" }`).
+    pub(crate) dedicated_yielded_to_main: bool,
     /// Its linked design files as the design last read them (`Documents::link_stamps`).
     pub(crate) link_stamps: Vec<(u64, crate::linked_source::Stamp)>,
     /// The folders the caller that opened it may use (`Documents::link_scope`).
@@ -260,6 +263,7 @@ impl DocSlot {
             reveals: Default::default(),
             agent_chat: Default::default(),
             dedicated_chat: false,
+            dedicated_yielded_to_main: false,
             link_stamps: Vec::new(),
             link_scope: None,
             edit_in_place: None,
@@ -389,6 +393,9 @@ pub struct Documents {
     pub(crate) active_tab_dedicated_chat: Option<Box<crate::agent_chat::AgentChat>>,
     /// Whether the active tab currently owns a dedicated assistant (#25499).
     pub(crate) active_dedicated_chat: bool,
+    /// Whether the active tab's open dedicated assistant has temporarily yielded its write lock
+    /// back to Main (`assistant.switch { conversation: "main" }`).
+    pub(crate) active_dedicated_yielded_to_main: bool,
     /// Whether `app.agent_chat` currently displays the active tab's dedicated assistant vs Main (#25499).
     pub(crate) viewing_dedicated: bool,
     /// Identity of the assistant conversation currently executing a synchronous tool dispatch
@@ -1025,8 +1032,9 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
     } else {
         crate::viewport::ViewScenes::default().swap(&mut app.viewport);
     }
-    let (outgoing_chat, outgoing_dedicated_chat) = if shared_chat {
+    let (outgoing_chat, outgoing_dedicated_chat, outgoing_dedicated_yielded) = if shared_chat {
         let outgoing = if app.docs.active_dedicated_chat {
+            let yielded = app.docs.active_dedicated_yielded_to_main;
             let dedicated = if app.docs.viewing_dedicated {
                 let mut main_chat = app.docs.shared_agent_chat.take().unwrap_or_default();
                 std::mem::swap(&mut app.agent_chat, &mut main_chat);
@@ -1035,26 +1043,38 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
             } else {
                 app.docs.active_tab_dedicated_chat.take().map_or_else(Default::default, |chat| *chat)
             };
-            (dedicated, true)
+            (dedicated, true, yielded)
         } else {
             let parked = app.docs.parked_agent_chat.take().map_or_else(Default::default, |chat| *chat);
-            (parked, false)
+            (parked, false, false)
         };
         if slot.dedicated_chat {
             let mut incoming = slot.agent_chat;
             incoming.dedicated = true;
-            std::mem::swap(&mut app.agent_chat, &mut incoming);
-            app.agent_chat.swap_panel_shell(&mut incoming);
-            app.docs.shared_agent_chat = Some(Box::new(incoming));
-            app.docs.active_tab_dedicated_chat = None;
-            app.docs.active_dedicated_chat = true;
-            app.docs.viewing_dedicated = true;
-            app.docs.parked_agent_chat = None;
+            let incoming_yielded = slot.dedicated_yielded_to_main;
+            if incoming_yielded {
+                app.docs.active_tab_dedicated_chat = Some(Box::new(incoming));
+                app.docs.shared_agent_chat = None;
+                app.docs.active_dedicated_chat = true;
+                app.docs.active_dedicated_yielded_to_main = true;
+                app.docs.viewing_dedicated = false;
+                app.docs.parked_agent_chat = None;
+            } else {
+                std::mem::swap(&mut app.agent_chat, &mut incoming);
+                app.agent_chat.swap_panel_shell(&mut incoming);
+                app.docs.shared_agent_chat = Some(Box::new(incoming));
+                app.docs.active_tab_dedicated_chat = None;
+                app.docs.active_dedicated_chat = true;
+                app.docs.active_dedicated_yielded_to_main = false;
+                app.docs.viewing_dedicated = true;
+                app.docs.parked_agent_chat = None;
+            }
         } else {
             app.docs.parked_agent_chat = Some(Box::new(slot.agent_chat));
             app.docs.shared_agent_chat = None;
             app.docs.active_tab_dedicated_chat = None;
             app.docs.active_dedicated_chat = false;
+            app.docs.active_dedicated_yielded_to_main = false;
             app.docs.viewing_dedicated = false;
         }
         outgoing
@@ -1063,16 +1083,18 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
         app.docs.shared_agent_chat = None;
         app.docs.active_tab_dedicated_chat = None;
         app.docs.active_dedicated_chat = false;
+        app.docs.active_dedicated_yielded_to_main = false;
         app.docs.viewing_dedicated = false;
-        (slot.agent_chat, false)
+        (slot.agent_chat, false, false)
     } else {
         app.docs.parked_agent_chat = None;
         app.docs.shared_agent_chat = None;
         app.docs.active_tab_dedicated_chat = None;
         app.docs.active_dedicated_chat = false;
+        app.docs.active_dedicated_yielded_to_main = false;
         app.docs.viewing_dedicated = false;
         app.agent_chat.swap_document(&mut slot.agent_chat);
-        (slot.agent_chat, false)
+        (slot.agent_chat, false, false)
     };
     let _ = app.docs.active_tab();
     let out_rev = app.session.revision;
@@ -1091,6 +1113,7 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
         reveals,
         agent_chat: outgoing_chat,
         dedicated_chat: outgoing_dedicated_chat,
+        dedicated_yielded_to_main: outgoing_dedicated_yielded,
         link_stamps: std::mem::replace(&mut app.docs.link_stamps, slot.link_stamps),
         link_scope: std::mem::replace(&mut app.docs.link_scope, slot.link_scope),
         edit_in_place: std::mem::replace(&mut app.edit_in_place.active, slot.edit_in_place),
@@ -4342,6 +4365,7 @@ pub(crate) fn close_background_dedicated_chat(app: &mut SolveApp, owner_tab: u64
     let active_tab = app.docs.current_tab();
     let Some(mut chat) = app.docs.slot_for_tab_mut(owner_tab).filter(|s| s.dedicated_chat).map(|s| {
         s.dedicated_chat = false;
+        s.dedicated_yielded_to_main = false;
         std::mem::take(&mut s.agent_chat)
     }) else {
         return;

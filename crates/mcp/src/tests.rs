@@ -6533,6 +6533,7 @@ impl crate::backend::Backend for AppTools {
             "assistant.stop" => Ok(json!({"stopped": false})),
             "assistant.reset" => Ok(json!({"reset": true, "agent": null})),
             "assistant.open" => Ok(json!({"opened": true})),
+            "assistant.switch" => Ok(json!({"switched": true, "active_owner": "main"})),
             "assistant.close" => Ok(json!({"closed": true, "stopped": false})),
             "assistant.wait" => Ok(json!({"timed_out": false, "closed": false, "items": []})),
             other => Err(format!("unknown method `{other}`")),
@@ -6711,6 +6712,7 @@ fn assistant_tools_need_the_desktop_app() {
         ("assistant_stop", json!({})),
         ("assistant_reset", json!({})),
         ("assistant_open", json!({})),
+        ("assistant_switch", json!({"conversation": "main"})),
         ("assistant_close", json!({})),
         ("assistant_wait", json!({})),
     ] {
@@ -6766,19 +6768,36 @@ fn assistant_tools_bridge_to_the_assistant_methods() {
     assert_eq!(app_methods(&b), ["assistant.stop"]);
     assert_eq!(b.calls[0].1, json!({"document": "Bracket", "conversation": "main"}));
 
-    let (b, r, is_err) = app_tool("assistant_reset", json!({"document": "Bracket", "conversation": "dedicated", "agent": "agent-a"}));
+    let (b, r, is_err) =
+        app_tool("assistant_reset", json!({"document": "Bracket", "conversation": "dedicated", "agent": "agent-a", "model": "gpt-5"}));
     assert!(!is_err, "{r}");
     assert_eq!(app_methods(&b), ["assistant.reset"]);
-    assert_eq!(b.calls[0].1, json!({"document": "Bracket", "conversation": "dedicated", "agent": "agent-a"}));
-    let (b, r, is_err) = app_tool("assistant_reset", json!({"agent": "   "}));
-    assert!(is_err && b.calls.is_empty(), "blank agent is not sent: {r}");
+    assert_eq!(b.calls[0].1, json!({"document": "Bracket", "conversation": "dedicated", "agent": "agent-a", "model": "gpt-5"}));
+    for bad in [json!({"agent": "   "}), json!({"model": "   "}), json!({"model": "bad model"})] {
+        let (b, r, is_err) = app_tool("assistant_reset", bad.clone());
+        assert!(is_err && b.calls.is_empty(), "invalid assistant_reset is not sent: {bad} -> {r}");
+    }
 
-    let (b, r, is_err) = app_tool("assistant_open", json!({"document": "Bracket", "agent": "agent-a"}));
+    let (b, r, is_err) = app_tool("assistant_open", json!({"document": "Bracket", "agent": "agent-a", "model": "claude-sonnet"}));
     assert!(!is_err, "{r}");
     assert_eq!(app_methods(&b), ["assistant.open"]);
-    assert_eq!(b.calls[0].1, json!({"document": "Bracket", "agent": "agent-a"}));
-    let (b, r, is_err) = app_tool("assistant_open", json!({"agent": " "}));
-    assert!(is_err && b.calls.is_empty(), "blank agent is not sent: {r}");
+    assert_eq!(b.calls[0].1, json!({"document": "Bracket", "agent": "agent-a", "model": "claude-sonnet"}));
+    for bad in [json!({"agent": " "}), json!({"model": " "}), json!({"model": "two words"})] {
+        let (b, r, is_err) = app_tool("assistant_open", bad.clone());
+        assert!(is_err && b.calls.is_empty(), "invalid assistant_open is not sent: {bad} -> {r}");
+    }
+
+    let (b, r, is_err) = app_tool("assistant_switch", json!({"document": "Bracket", "conversation": "main"}));
+    assert!(!is_err, "{r}");
+    assert_eq!(app_methods(&b), ["assistant.switch"]);
+    assert_eq!(b.calls[0].1, json!({"document": "Bracket", "conversation": "main"}));
+    let (b, r, is_err) = app_tool("assistant_switch", json!({"conversation": "dedicated"}));
+    assert!(!is_err, "{r}");
+    assert_eq!(b.calls[0].1, json!({"conversation": "dedicated"}));
+    for bad in [json!({}), json!({"conversation": "other"})] {
+        let (b, r, is_err) = app_tool("assistant_switch", bad.clone());
+        assert!(is_err && b.calls.is_empty(), "invalid assistant_switch is not sent: {bad} -> {r}");
+    }
     let (b, r, is_err) = app_tool("assistant_close", json!({"document": 3}));
     assert!(!is_err, "{r}");
     assert_eq!(app_methods(&b), ["assistant.close"]);
@@ -6825,6 +6844,7 @@ fn assistant_tools_have_narrow_schemas_and_no_approval_tool() {
         ("assistant_stop", false),
         ("assistant_reset", false),
         ("assistant_open", false),
+        ("assistant_switch", false),
         ("assistant_close", false),
         ("assistant_wait", true),
     ] {
@@ -6836,13 +6856,27 @@ fn assistant_tools_have_narrow_schemas_and_no_approval_tool() {
             "{name}: {a}"
         );
         assert_eq!(t["inputSchema"]["additionalProperties"], false, "{name}");
-        assert!(t["description"].as_str().unwrap().contains("not available in the in-app Assistant"), "{name}");
+        let desc = t["description"].as_str().unwrap();
+        assert!(desc.contains("not available in dedicated or per-tab in-app Assistants"), "{name}: {desc}");
     }
     assert_eq!(find("assistant_send")["inputSchema"]["required"], json!(["prompt"]));
+    assert_eq!(find("assistant_switch")["inputSchema"]["required"], json!(["conversation"]));
     assert_eq!(find("assistant_list")["inputSchema"]["properties"], json!({}));
-    for name in ["assistant_read", "assistant_send", "assistant_stop", "assistant_reset", "assistant_open", "assistant_close", "assistant_wait"] {
+    assert!(crate::ASSISTANT_TOOLS.contains(&"assistant_switch"));
+    for name in [
+        "assistant_read",
+        "assistant_send",
+        "assistant_stop",
+        "assistant_reset",
+        "assistant_open",
+        "assistant_switch",
+        "assistant_close",
+        "assistant_wait",
+    ] {
         assert!(find(name)["inputSchema"]["properties"]["document"]["anyOf"].is_array(), "{name}");
     }
+    assert_eq!(find("assistant_open")["inputSchema"]["properties"]["model"]["type"], json!("string"));
+    assert_eq!(find("assistant_reset")["inputSchema"]["properties"]["model"]["type"], json!("string"));
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
     assert!(names.iter().all(|n| !n.starts_with("assistant_") || crate::ASSISTANT_TOOLS.contains(n)), "{names:?}");
     let mut s = server();
@@ -6855,8 +6889,13 @@ fn assistant_tools_have_narrow_schemas_and_no_approval_tool() {
         ("assistant_stop", json!({"all": true})),
         ("assistant_reset", json!({"bogus": 1})),
         ("assistant_reset", json!({"agent": 123})),
+        ("assistant_reset", json!({"model": 123})),
         ("assistant_open", json!({"conversation": "dedicated"})),
         ("assistant_open", json!({"agent": 123})),
+        ("assistant_open", json!({"model": 123})),
+        ("assistant_switch", json!({})),
+        ("assistant_switch", json!({"conversation": "both"})),
+        ("assistant_switch", json!({"conversation": "main", "force": true})),
         ("assistant_close", json!({"force": true})),
         ("assistant_wait", json!({"bogus": 1})),
         ("assistant_wait", json!({"timeout_ms": "forever"})),
