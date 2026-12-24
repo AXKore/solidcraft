@@ -104,7 +104,16 @@ pub const CORE_TOOLS: &[&str] = &[
 /// Unlike CAD commands, these are not in the engine command registry (so `find_commands`
 /// never discovers them); they are listed alongside [`CORE_TOOLS`] when bridged to the
 /// desktop app for external MCP clients.
-pub const ASSISTANT_TOOLS: &[&str] = &["assistant_list", "assistant_read", "assistant_send", "assistant_stop", "assistant_reset", "assistant_wait"];
+pub const ASSISTANT_TOOLS: &[&str] = &[
+    "assistant_list",
+    "assistant_open",
+    "assistant_read",
+    "assistant_send",
+    "assistant_stop",
+    "assistant_reset",
+    "assistant_close",
+    "assistant_wait",
+];
 
 /// Every tool, with its JSON schema, as the server has them by default. The same list serves the
 /// headless and the bridged backend.
@@ -610,7 +619,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              small local CAD work in that design): `document` (id), `tab_id`, `title`, `path`, `active`, `connected`, `running` (a turn is in \
              progress), `queued` (messages waiting), `waiting_approvals_count` (questions waiting for the person), `revision` and \
              `shared_session`. Tabs whose design lies outside this server's folders are not listed. Use it to pick the `document` for \
-             `assistant_read`, `assistant_wait`, `assistant_send`, `assistant_stop` and `assistant_reset`. External MCP clients only; not \
+             `assistant_read`, `assistant_wait`, `assistant_send`, `assistant_stop`, `assistant_reset`, `assistant_open` and \
+             `assistant_close`; `dedicated_chat` says which tabs have a dedicated assistant. External MCP clients only; not \
              available in the in-app Assistant. Needs the desktop app: headless returns an error.",
             object(json!({}), &[]),
             Effect::ReadOnly,
@@ -694,6 +704,42 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "document": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "The tab: its `document` id, `tab_id`, path or title from `assistant_list` (default: the active tab)"},
                     "conversation": {"type": "string", "enum": ["main", "dedicated"], "description": "Optional conversation on the resolved tab: `dedicated` or `main` (`main` addresses the shared Main conversation when Keep one chat across design tabs is on — refused if that tab does not hold Main — or that tab's own conversation when off; refused for `dedicated` if none is open on that tab)"},
                     "agent": {"type": "string", "minLength": 1, "description": "Optional agent id or display name to switch that conversation to"},
+                }),
+                &[],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "assistant_open",
+            "Open a dedicated assistant",
+            "Give a design tab a dedicated assistant: a second built-in Assistant that works on that design and the designs it links, at \
+             the same time as Main and as the dedicated assistants of other tabs. The tab may be in the background, the person's panel \
+             keeps the conversation it shows, and the agent starts with the first `assistant_send` (`conversation: \"dedicated\"`), so to \
+             run several at once: open one per tab, send each its task, then `assistant_wait` with `documents`. A tab that already has \
+             one keeps it (`opened: false`). `agent` picks the agent by id or display name (Main's when left out). Refused when Preferences \
+             > Keep one chat across design tabs is off (each tab then has its own Assistant), when that design or one it links is \
+             already under another dedicated assistant, and while Main works on that tab. Open the design first if it has no tab. \
+             External MCP clients only; not available in the in-app Assistant. Needs the desktop app: headless returns an error.",
+            object(
+                json!({
+                    "document": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "The tab: its `document` id, `tab_id`, path or title from `assistant_list` (default: the active tab)"},
+                    "agent": {"type": "string", "minLength": 1, "description": "Optional agent id or display name it runs (default: Main's agent)"},
+                }),
+                &[],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "assistant_close",
+            "Close a dedicated assistant",
+            "Close a design tab's dedicated assistant: stops the turn it is on and ends its conversation, so Main may work on that design and \
+             the designs it links again. The tab stays open and the design as it is. Read what you need with `assistant_read` first. Refused \
+             while messages, a draft or files wait in it. Does nothing on a tab without one (`closed: false`). A lost reply is never sent \
+             again by this server. External MCP clients only; not available in the in-app Assistant. Needs the desktop app: headless \
+             returns an error.",
+            object(
+                json!({
+                    "document": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "The tab: its `document` id, `tab_id`, path or title from `assistant_list` (default: the active tab)"},
                 }),
                 &[],
             ),
@@ -1251,7 +1297,10 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
     let empty = Map::new();
     let a = args.as_object().unwrap_or(&empty);
     if let Some(doc) = a.get("document").filter(|v| !v.is_null())
-        && !matches!(name, "assistant_read" | "assistant_wait" | "assistant_send" | "assistant_stop" | "assistant_reset")
+        && !matches!(
+            name,
+            "assistant_read" | "assistant_wait" | "assistant_send" | "assistant_stop" | "assistant_reset" | "assistant_open" | "assistant_close"
+        )
     {
         if !is_document_targeted_tool(name) {
             return text_result(&Value::String(format!("`{name}` does not support `document`")), true, opts);
@@ -2150,7 +2199,8 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
             }
             b.call("ui.agent_cursor", params)
         }
-        "assistant_list" | "assistant_read" | "assistant_send" | "assistant_stop" | "assistant_reset" | "assistant_wait" => assistant(b, name, a),
+        "assistant_list" | "assistant_read" | "assistant_send" | "assistant_stop" | "assistant_reset" | "assistant_wait" | "assistant_open"
+        | "assistant_close" => assistant(b, name, a),
         "undo" => exec(b, "edit.undo", json!({})),
         "redo" => exec(b, "edit.redo", json!({})),
         "new_design" => exec(b, "file.new", pick(a, &["name", "new_tab"])),
@@ -2163,7 +2213,8 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
 /// `assistant_list`, `assistant_read`, `assistant_send`, `assistant_stop`, `assistant_reset` and
 /// `assistant_wait` (#23624, #24085): the desktop app's per-tab Assistant, over the `assistant.*`
 /// control methods. They are the app's own, so a headless session says so at once;
-/// `assistant_send`, `assistant_stop` and `assistant_reset` are never sent twice (see `Remote`).
+/// `assistant_send`, `assistant_stop`, `assistant_reset` and `assistant_close` are never sent twice
+/// (see `Remote`).
 fn assistant(b: &mut dyn Backend, tool: &str, a: &Map<String, Value>) -> Result<Value, String> {
     if !b.has_ui() {
         return Err(format!("{tool}: needs the desktop app (headless has no design tabs, so no per-tab Assistant)"));
@@ -2173,6 +2224,8 @@ fn assistant(b: &mut dyn Backend, tool: &str, a: &Map<String, Value>) -> Result<
         "assistant_read" => ("assistant.read", &["document", "conversation", "since", "limit", "summary_only", "include_model_summary"]),
         "assistant_send" => ("assistant.send", &["prompt", "document", "conversation"]),
         "assistant_reset" => ("assistant.reset", &["document", "conversation", "agent"]),
+        "assistant_open" => ("assistant.open", &["document", "agent"]),
+        "assistant_close" => ("assistant.close", &["document"]),
         "assistant_wait" => {
             ("assistant.wait", &["document", "documents", "conversation", "since", "timeout_ms", "limit", "summary_only", "include_model_summary"])
         }
@@ -2186,8 +2239,11 @@ fn assistant(b: &mut dyn Backend, tool: &str, a: &Map<String, Value>) -> Result<
     if tool == "assistant_send" && str_arg(a, "prompt").is_none_or(|p| p.trim().is_empty()) {
         return Err("assistant_send: `prompt` must be a non-empty string".into());
     }
-    if tool == "assistant_reset" && a.get("agent").is_some_and(|v| !v.is_null()) && str_arg(a, "agent").is_none_or(|s| s.trim().is_empty()) {
-        return Err("assistant_reset: `agent` must be a non-empty string".into());
+    if matches!(tool, "assistant_reset" | "assistant_open")
+        && a.get("agent").is_some_and(|v| !v.is_null())
+        && str_arg(a, "agent").is_none_or(|s| s.trim().is_empty())
+    {
+        return Err(format!("{tool}: `agent` must be a non-empty string"));
     }
     if tool == "assistant_wait" {
         let has = |k: &str| a.get(k).is_some_and(|v| !v.is_null());
@@ -2505,9 +2561,8 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
         "quit_app" => Err("`quit_app` is a tool, not a command: call it on its own".into()),
         "preferences" => Err("`preferences` is a tool, not a command: call it on its own".into()),
         "agent_cursor" => Err("`agent_cursor` is a tool, not a command: call it on its own".into()),
-        "assistant_list" | "assistant_read" | "assistant_send" | "assistant_stop" | "assistant_reset" | "assistant_wait" => {
-            Err(format!("`{command}` is a tool, not a command: call it on its own"))
-        }
+        "assistant_list" | "assistant_read" | "assistant_send" | "assistant_stop" | "assistant_reset" | "assistant_wait" | "assistant_open"
+        | "assistant_close" => Err(format!("`{command}` is a tool, not a command: call it on its own")),
         "version" => Err("`version` is a tool, not a command: call it on its own".into()),
         // An engine command: the step goes as it is.
         _ => Ok((String::new(), Value::Null, None)),
@@ -2550,7 +2605,9 @@ fn tool_step_arguments(step: &Value, defs: &[Value]) -> Result<(), String> {
 /// The tool names a `batch` step may not be (or is mapped from): `execute` must not wrap them.
 const TOOL_STEPS: &[&str] = &[
     "agent_cursor",
+    "assistant_close",
     "assistant_list",
+    "assistant_open",
     "assistant_read",
     "assistant_reset",
     "assistant_send",

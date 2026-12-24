@@ -36,7 +36,9 @@ use super::{
 };
 use crate::SolveApp;
 use crate::control::{ControlRequest, ControlResponse};
-use crate::control_params::{AssistantRead, AssistantReset, AssistantSend, AssistantStop, AssistantWait, ConversationParam, IdOrName};
+use crate::control_params::{
+    AssistantClose, AssistantOpen, AssistantRead, AssistantReset, AssistantSend, AssistantStop, AssistantWait, ConversationParam, IdOrName,
+};
 
 /// Transcript items `assistant.read` returns when `limit` is left out.
 const DEFAULT_READ_LIMIT: usize = 100;
@@ -803,10 +805,10 @@ pub(crate) fn stop(app: &mut SolveApp, q: AssistantStop) -> Result<Value, String
 
 /// Resolve an agent profile by id or display name (exact id, case-insensitive id, exact name,
 /// case-insensitive name), refusing unknown or ambiguous names with the available entries listed.
-fn resolve_agent<'a>(entries: &'a [agents::Entry], wanted: &str) -> Result<&'a agents::Entry, String> {
+fn resolve_agent<'a>(entries: &'a [agents::Entry], wanted: &str, method: &str) -> Result<&'a agents::Entry, String> {
     let key = wanted.trim();
     if key.is_empty() {
-        return Err("assistant.reset: `agent` must be a non-empty string".into());
+        return Err(format!("{method}: `agent` must be a non-empty string"));
     }
     let rules: [&dyn Fn(&agents::Entry) -> bool; 4] =
         [&|e| e.id == key, &|e| e.id.eq_ignore_ascii_case(key), &|e| e.name == key, &|e| e.name.eq_ignore_ascii_case(key)];
@@ -817,15 +819,15 @@ fn resolve_agent<'a>(entries: &'a [agents::Entry], wanted: &str) -> Result<&'a a
             [one] => return Ok(*one),
             many => {
                 let ids: Vec<&str> = many.iter().map(|e| e.id.as_str()).collect();
-                return Err(format!("assistant.reset: `{}` matches {} agents ({}): name one by id", clip(key, 80), many.len(), ids.join(", ")));
+                return Err(format!("{method}: `{}` matches {} agents ({}): name one by id", clip(key, 80), many.len(), ids.join(", ")));
             }
         }
     }
     if entries.is_empty() {
-        return Err(format!("assistant.reset: unknown agent `{}`; no agents are configured", clip(key, 80)));
+        return Err(format!("{method}: unknown agent `{}`; no agents are configured", clip(key, 80)));
     }
     let available: Vec<String> = entries.iter().map(|e| if e.name == e.id { e.id.clone() } else { format!("{} ({})", e.id, e.name) }).collect();
-    Err(format!("assistant.reset: unknown agent `{}`; available: {}", clip(key, 80), available.join(", ")))
+    Err(format!("{method}: unknown agent `{}`; available: {}", clip(key, 80), available.join(", ")))
 }
 
 /// Clear conversation history and state on `chat` (leaving the person's unsent composer draft,
@@ -908,7 +910,7 @@ pub(crate) fn reset(app: &mut SolveApp, q: AssistantReset) -> Result<Value, Stri
     let target = resolve_conversation(shared, &open, tab, shared_owner, q.conversation, "assistant.reset")?;
     let entries = agents::entries(app);
     let switch_agent = match q.agent.as_deref() {
-        Some(wanted) => Some(resolve_agent(&entries, wanted)?.id.clone()),
+        Some(wanted) => Some(resolve_agent(&entries, wanted, "assistant.reset")?.id.clone()),
         None => None,
     };
     let allow_paths = configured_allow_paths(&app.preferences.agent_allowed_paths);
@@ -1076,6 +1078,93 @@ pub(crate) fn reset(app: &mut SolveApp, q: AssistantReset) -> Result<Value, Stri
 /// Whether `chat` is actively running a turn or starting up without waiting on a person's approval.
 fn is_running(chat: &AgentChat) -> bool {
     chat.waiting() == 0 && matches!(chat.state(), State::Busy | State::Starting)
+}
+
+/// `assistant.open {document?, agent?}`: give the tab a dedicated assistant, as the panel's Dedicated
+/// button does, but without showing it: the conversation the person looks at stays, and its agent
+/// starts with the first `assistant.send`. A tab that has one keeps it (`opened: false`).
+pub(crate) fn open(app: &mut SolveApp, q: AssistantOpen) -> Result<Value, String> {
+    require_shown(app)?;
+    if !app.preferences.agent_shared_session {
+        return Err(
+            "assistant.open: Keep one chat across design tabs is off, so every tab already has an Assistant of its own: use `assistant.send` \
+                    with its `document`"
+                .into(),
+        );
+    }
+    let open = tabs(app);
+    let tab = resolve(&open, q.document.as_ref())?;
+    let agent = match q.agent.as_deref() {
+        Some(wanted) => Some(resolve_agent(&agents::entries(app), wanted, "assistant.open")?.id.clone()),
+        None => None,
+    };
+    let opened = !tab.dedicated_chat;
+    if opened {
+        let main = super::main_chat(app);
+        if main.has_active_turn() && main.target_tab().unwrap_or(app.docs.current_tab()) == tab.tab_id {
+            return Err("assistant.open: the Main Assistant is working on that tab: wait for it to finish (`assistant.wait`) or stop it first".into());
+        }
+        super::open_dedicated_behind(app, tab.tab_id, agent).map_err(|conflict| match conflict {
+            super::DedicatedConflict::Inside(_) => {
+                "assistant.open: that design is linked under a tab that has a dedicated assistant, which already works on it (see `dedicated_chat` in `assistant.list`)"
+            }
+            super::DedicatedConflict::Contains(_) => {
+                "assistant.open: a design linked under that one already has a dedicated assistant (see `dedicated_chat` in `assistant.list`): close it first"
+            }
+        })?;
+    } else if let Some(agent) = agent
+        && with_wait_conversation(app, tab, WaitConversation::Dedicated, |chat, _| chat.agent_id.as_ref() != Some(&agent)).ok_or_else(gone)?
+    {
+        return Err("assistant.open: that tab has a dedicated assistant that runs another agent: switch it with `assistant.reset` and `agent`".into());
+    }
+    let shared = app.preferences.agent_shared_session;
+    let now = tabs(app);
+    let tab = now.iter().find(|t| t.tab_id == tab.tab_id).ok_or_else(gone)?;
+    let mut out =
+        with_wait_conversation(app, tab, WaitConversation::Dedicated, |chat, session| info(chat, session, tab, shared, true)).ok_or_else(gone)?;
+    put(&mut out, "opened", json!(opened));
+    Ok(out)
+}
+
+/// `assistant.close {document?}`: close the tab's dedicated assistant, stopping the turn it is on, so
+/// its linked designs are Main's again. Its conversation goes; the design stays as it is. Refused
+/// while a message, a draft or files wait in it.
+pub(crate) fn close(app: &mut SolveApp, q: AssistantClose) -> Result<Value, String> {
+    require_shown(app)?;
+    let open = tabs(app);
+    let tab = resolve(&open, q.document.as_ref())?;
+    let mut stopped = false;
+    if tab.dedicated_chat {
+        let (waiting, running) = with_wait_conversation(app, tab, WaitConversation::Dedicated, |chat, _| {
+            (
+                !chat.pending.is_empty() || chat.queued.is_some() || !chat.input.trim().is_empty() || chat.files() > 0,
+                matches!(chat.state(), State::Busy | State::Starting),
+            )
+        })
+        .ok_or_else(gone)?;
+        if waiting {
+            return Err(
+                "assistant.close: messages, a draft or files wait in that dedicated assistant: they are sent or cleared first (`assistant.reset` \
+                        clears the queue, not the person's draft)"
+                    .into(),
+            );
+        }
+        stopped = running;
+        if tab.active {
+            super::close_dedicated_chat(app);
+        } else {
+            crate::documents::close_background_dedicated_chat(app, tab.tab_id);
+        }
+        crate::documents::release_idle_background_forms(app);
+    }
+    Ok(json!({
+        "document": tab.document_id,
+        "document_id": tab.document_id,
+        "tab_id": tab.tab_id,
+        "title": tab.title,
+        "closed": tab.dedicated_chat,
+        "stopped": stopped,
+    }))
 }
 
 /// Which conversation an accepted `assistant.wait` is bound to so opening or closing a Dedicated
@@ -2837,5 +2926,176 @@ mod tests {
             .expect("reads per-tab conversation");
         assert!(snap["items"].as_array().unwrap().iter().any(|i| i["text"] == "per tab"), "{snap}");
         let _ = ctx;
+    }
+
+    /// Open `document`'s dedicated assistant and give it a ready agent.
+    fn open_ready(app: &mut SolveApp, document: Option<IdOrName>, index: usize) -> Probe {
+        let reply = open(app, AssistantOpen { document, agent: None }).expect("opens");
+        assert_eq!((&reply["opened"], &reply["dedicated_chat"], &reply["state"]), (&json!(true), &json!(true), &json!("off")), "{reply}");
+        let probe = Probe::default();
+        let chat = if index == app.docs.active {
+            app.docs.active_tab_dedicated_chat.as_deref_mut().expect("parked beside Main")
+        } else {
+            &mut app.docs.slot_mut(index).expect("a tab behind").agent_chat
+        };
+        assert!(chat.dedicated, "a dedicated conversation");
+        chat.backend = Some(Box::new(probe.clone()));
+        chat.state = Some(State::Ready);
+        probe
+    }
+
+    /// An external client opens a dedicated assistant on the shown tab and on one behind it, and both
+    /// work at once beside Main, whose conversation stays the one shown with its draft.
+    #[test]
+    fn open_gives_shown_and_background_tabs_dedicated_assistants_that_work_at_once() {
+        let (mut app, main_probe, ctx) = fixture();
+        app.preferences.agent_shared_session = true;
+        app.session.doc_mut().name = "Shown".into();
+        let parked = tab_behind(&mut app, "Behind", None);
+        app.agent_chat.input = "a half-written message".into();
+
+        let behind_probe = open_ready(&mut app, doc("Behind"), 1);
+        let shown_probe = open_ready(&mut app, None, 0);
+        assert!(!app.docs.viewing_dedicated, "the panel still shows Main");
+        assert_eq!(app.agent_chat.input, "a half-written message");
+        assert!(parked.calls().iter().all(|c| !c.starts_with("prompt")), "the parked conversation got nothing");
+
+        for (tab, prompt) in [("Behind", "fillet it"), ("Shown", "drill it")] {
+            let sent =
+                send(&mut app, &ctx, AssistantSend { prompt: prompt.into(), document: doc(tab), conversation: Some(ConversationParam::Dedicated) })
+                    .expect("sent to the dedicated assistant");
+            assert_eq!(sent["status"], "started", "{sent}");
+        }
+        send(&mut app, &ctx, AssistantSend { prompt: "plan".into(), document: doc("Shown"), conversation: Some(ConversationParam::Main) }).unwrap();
+        assert_eq!(behind_probe.calls(), ["prompt: fillet it"]);
+        assert_eq!(shown_probe.calls(), ["prompt: drill it"]);
+        assert_eq!(main_probe.calls(), ["prompt: plan"]);
+        let listed = list(&mut app).unwrap();
+        for tab in listed["tabs"].as_array().unwrap() {
+            assert_eq!((&tab["dedicated_chat"], &tab["running"]), (&json!(true), &json!(true)), "{listed}");
+        }
+
+        // Opening again keeps the one there, its turn included.
+        let again = open(&mut app, AssistantOpen { document: doc("Behind"), agent: None }).unwrap();
+        assert_eq!((&again["opened"], &again["running"]), (&json!(false), &json!(true)), "{again}");
+        // Showing the tab behind shows its dedicated assistant, as one opened by hand.
+        crate::documents::switch(&mut app, 1);
+        assert!(app.docs.active_dedicated_chat && app.agent_chat.dedicated);
+        assert!(app.agent_chat.items.iter().any(|i| matches!(i, Item::User { text, .. } if text == "fillet it")));
+    }
+
+    /// Closing stops the turn, gives the tab back to Main and leaves the other ones; a draft or a
+    /// queued message in it is not thrown away.
+    #[test]
+    fn close_ends_a_dedicated_assistant_and_keeps_what_waits_in_it() {
+        let (mut app, main_probe, ctx) = fixture();
+        app.preferences.agent_shared_session = true;
+        app.session.doc_mut().name = "Shown".into();
+        let _ = tab_behind(&mut app, "Behind", None);
+        let behind_probe = open_ready(&mut app, doc("Behind"), 1);
+        let _shown_probe = open_ready(&mut app, None, 0);
+        let ask = |app: &mut SolveApp, tab: &str| {
+            send(app, &ctx, AssistantSend { prompt: "work".into(), document: doc(tab), conversation: Some(ConversationParam::Dedicated) }).unwrap()
+        };
+        ask(&mut app, "Behind");
+        assert_eq!(ask(&mut app, "Behind")["status"], "queued");
+        let kept = close(&mut app, AssistantClose { document: doc("Behind") }).expect_err("a queued message");
+        assert!(kept.contains("wait in that dedicated assistant"), "{kept}");
+        behind(&mut app).pending.clear();
+        behind(&mut app).input = "my draft".into();
+        assert!(close(&mut app, AssistantClose { document: doc("Behind") }).is_err(), "a draft");
+        behind(&mut app).input.clear();
+
+        let closed = close(&mut app, AssistantClose { document: doc("Behind") }).unwrap();
+        assert_eq!((&closed["closed"], &closed["stopped"]), (&json!(true), &json!(true)), "{closed}");
+        assert!(!app.docs.slot_mut(1).unwrap().dedicated_chat && behind(&mut app).backend.is_none());
+        assert_eq!(behind_probe.calls(), ["prompt: work", "cancel"], "the turn was stopped and nothing more was sent");
+        assert!(app.docs.active_dedicated_chat, "the shown tab keeps its own");
+        let idle = close(&mut app, AssistantClose { document: None }).unwrap();
+        assert_eq!((&idle["closed"], &idle["stopped"]), (&json!(true), &json!(false)), "{idle}");
+        assert!(!app.docs.active_dedicated_chat && app.docs.active_tab_dedicated_chat.is_none());
+        let none = close(&mut app, AssistantClose { document: None }).unwrap();
+        assert_eq!(none["closed"], false, "{none}");
+        send_to(&mut app, &ctx, None, "main again").expect("Main is as before");
+        assert_eq!(main_probe.calls(), ["prompt: main again"]);
+    }
+
+    /// Closing also refuses a prompt waiting for the agent to start (`queued`) or attached files,
+    /// and reports `stopped: true` when closing a dedicated assistant that is still `Starting`.
+    #[test]
+    fn close_refuses_queued_prompt_and_files_and_stops_starting_assistant() {
+        let (mut app, _main_probe, ctx) = fixture();
+        app.preferences.agent_shared_session = true;
+        app.session.doc_mut().name = "Shown".into();
+        let _ = tab_behind(&mut app, "Behind", None);
+        let _behind_probe = open_ready(&mut app, doc("Behind"), 1);
+
+        // A prompt queued while starting (`chat.queued.is_some()`) is kept.
+        behind(&mut app).state = Some(State::Starting);
+        let req = AssistantSend { prompt: "start work".into(), document: doc("Behind"), conversation: Some(ConversationParam::Dedicated) };
+        let held = send(&mut app, &ctx, req).expect("held while starting");
+        assert_eq!(held["status"], "waiting_for_agent", "{held}");
+        assert!(behind(&mut app).queued.is_some());
+        let kept = close(&mut app, AssistantClose { document: doc("Behind") }).expect_err("a startup-queued message");
+        assert!(kept.contains("wait in that dedicated assistant"), "{kept}");
+        assert!(app.docs.slot(1).unwrap().dedicated_chat, "dedicated assistant stays open");
+        behind(&mut app).queued = None;
+
+        // An attached file (`chat.files() > 0`) is also kept.
+        behind(&mut app).attachments.push(super::super::attach::Attachment::imported("part.step".into()));
+        let kept = close(&mut app, AssistantClose { document: doc("Behind") }).expect_err("an attached file");
+        assert!(kept.contains("wait in that dedicated assistant"), "{kept}");
+        assert!(app.docs.slot(1).unwrap().dedicated_chat, "dedicated assistant stays open");
+        behind(&mut app).attachments.clear();
+
+        // Closing while `State::Starting` reports `stopped: true`.
+        let closed = close(&mut app, AssistantClose { document: doc("Behind") }).unwrap();
+        assert_eq!((&closed["closed"], &closed["stopped"]), (&json!(true), &json!(true)), "{closed}");
+        assert_eq!(closed["document_id"], closed["document"], "{closed}");
+        assert!(!app.docs.slot(1).unwrap().dedicated_chat && behind(&mut app).backend.is_none());
+    }
+
+    /// `assistant.open` also refuses on the shown tab when Main has an active turn with no explicit
+    /// `target_tab` (it falls back to the shown tab).
+    #[test]
+    fn open_refuses_shown_tab_when_main_turn_has_no_target_tab() {
+        let (mut app, _probe, ctx) = fixture();
+        app.preferences.agent_shared_session = true;
+        app.session.doc_mut().name = "Shown".into();
+        let _ = tab_behind(&mut app, "Behind", None);
+        send_to(&mut app, &ctx, None, "busy").unwrap();
+        let turn = app.agent_chat.turn.as_mut().expect("active turn");
+        turn.target_tab = None;
+        assert!(app.agent_chat.has_active_turn() && app.agent_chat.target_tab().is_none());
+
+        let err = open(&mut app, AssistantOpen::default()).expect_err("Main works on the shown tab");
+        assert!(err.contains("Main Assistant is working on that tab"), "{err}");
+        assert_eq!(crate::agent_chat::dedicated_count(&app), 0);
+
+        // A tab behind is not affected by Main's untargeted turn on the shown tab.
+        let bg = open(&mut app, AssistantOpen { document: doc("Behind"), agent: None }).expect("behind tab may open");
+        assert_eq!(bg["opened"], true, "{bg}");
+        assert_eq!(crate::agent_chat::dedicated_count(&app), 1);
+    }
+
+    /// `assistant.open` refuses without changing anything: with a conversation per tab, for an unknown
+    /// tab or agent, while Main works there, and on a design another dedicated assistant works on.
+    #[test]
+    fn open_refuses_where_a_dedicated_assistant_cannot_work() {
+        let (mut app, _probe, ctx) = fixture();
+        app.session.doc_mut().name = "Shown".into();
+        let refused = |app: &mut SolveApp, q: AssistantOpen, says: &str| {
+            let err = open(app, q).expect_err(says);
+            assert!(err.contains(says), "{err}");
+            assert_eq!(crate::agent_chat::dedicated_count(app), 0, "{says}");
+        };
+        refused(&mut app, AssistantOpen::default(), "already has an Assistant of its own");
+        app.preferences.agent_shared_session = true;
+        refused(&mut app, AssistantOpen { document: doc("Nothing"), agent: None }, "no Assistant tab matches");
+        refused(&mut app, AssistantOpen { document: None, agent: Some("missing-agent".into()) }, "unknown agent");
+        send_to(&mut app, &ctx, None, "busy").unwrap();
+        refused(&mut app, AssistantOpen::default(), "Main Assistant is working on that tab");
+        app.preferences.ai_features = false;
+        refused(&mut app, AssistantOpen::default(), "turned off");
     }
 }

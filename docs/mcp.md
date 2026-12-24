@@ -568,6 +568,15 @@ desktop app only:
   person's unsent composer draft and the design geometry/undo history untouched), and optionally
   switches that conversation's agent profile by id or display name (refusing unknown names with the
   available list). A lost reply is never sent again by the server.
+- `assistant_open {document?, agent?}` gives a tab, shown or in the background, a dedicated assistant
+  that works on that design and the designs it links beside Main. The person's panel keeps the
+  conversation it shows, and the agent starts with the first `assistant_send`. `opened` is `false`
+  when the tab already had one. Refused when Keep one chat across design tabs is off (each tab then
+  has its own Assistant), when that design or one it links is already under another dedicated
+  assistant, and while Main works on that tab.
+- `assistant_close {document?}` stops the turn a tab's dedicated assistant is on and ends its
+  conversation; the design stays as it is. Refused while messages, a draft or files wait in it. A
+  lost reply is never sent again by the server.
 - `assistant_wait {document?, documents?, conversation?, since?, timeout_ms?, limit?, summary_only?, include_model_summary?}`
   waits without polling until the watched Assistant conversation(s) settle (idle, failed, exited,
   sign-in required, or paused awaiting approval), emit items past `since`, close (waking with
@@ -599,8 +608,8 @@ Headless servers return an error saying they need the desktop app.
 
 Each tool says what it may do, for clients that ask before running tools (or auto-approve on
 these hints). `list_commands`, `describe_command`, `find_commands`, `inspect_design`, `measure`, `body_topology`,
-`skill_reference`, `crash_reports`, `assistant_list`, `assistant_read`, `assistant_wait`, `pending` and `running` are read-only. `assistant_send`, `assistant_stop` and `assistant_reset`
-change the app (not read-only, not destructive). `set_parameter`, `undo` and `redo`
+`skill_reference`, `crash_reports`, `assistant_list`, `assistant_read`, `assistant_wait`, `pending` and `running` are read-only. `assistant_send`, `assistant_stop`, `assistant_reset`,
+`assistant_open` and `assistant_close` change the app (not read-only, not destructive). `set_parameter`, `undo` and `redo`
 change the design undoably, and so does `check_parameters` (it changes the design and puts it back:
 not read-only, not destructive). `new_design` replaces it (destructive). `documents` and `quit_app` are also destructive because forced closes can discard unsaved work.
 `preferences` and `agent_cursor` change app settings (not read-only, not destructive). `execute`, `call_command`, `batch`, `open`, `save`, `export`,

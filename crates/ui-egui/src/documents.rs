@@ -4272,30 +4272,36 @@ pub(crate) fn close_all_dedicated_chats(app: &mut SolveApp) {
     if app.docs.active_dedicated_chat {
         crate::agent_chat::close_dedicated_chat(app);
     }
-    let active_tab = app.docs.current_tab();
     let dedicated_tabs: Vec<u64> = app.docs.background_slots().filter(|s| s.dedicated_chat).map(|s| s.tab).collect();
     for owner_tab in dedicated_tabs {
-        let Some(mut chat) = app.docs.slot_for_tab_mut(owner_tab).map(|s| {
-            s.dedicated_chat = false;
-            std::mem::take(&mut s.agent_chat)
-        }) else {
-            continue;
-        };
-        if let Some(turn) = chat.active_turn() {
-            app.chat_jobs.cancel_turn(&turn);
-            for slot in app.docs.background_mut() {
-                slot.jobs.chat_jobs.cancel_turn(&turn);
-            }
+        close_background_dedicated_chat(app, owner_tab);
+    }
+}
+
+/// Disconnect and clear the dedicated assistant of the tab numbered `owner_tab`, behind the one
+/// shown, stopping the turn it is on.
+pub(crate) fn close_background_dedicated_chat(app: &mut SolveApp, owner_tab: u64) {
+    let active_tab = app.docs.current_tab();
+    let Some(mut chat) = app.docs.slot_for_tab_mut(owner_tab).filter(|s| s.dedicated_chat).map(|s| {
+        s.dedicated_chat = false;
+        std::mem::take(&mut s.agent_chat)
+    }) else {
+        return;
+    };
+    if let Some(turn) = chat.active_turn() {
+        app.chat_jobs.cancel_turn(&turn);
+        for slot in app.docs.background_mut() {
+            slot.jobs.chat_jobs.cancel_turn(&turn);
         }
-        let target_tab = chat.target_tab().unwrap_or(owner_tab);
-        if target_tab == active_tab {
-            chat.disconnect_document(&mut app.session, false);
-        } else if let Some(target_slot) = app.docs.slot_for_tab_mut(target_tab) {
-            chat.disconnect_document(&mut target_slot.session, false);
-            release_background_forms_for_tab(app, target_tab);
-        } else if let Some(owner_slot) = app.docs.slot_for_tab_mut(owner_tab) {
-            chat.disconnect_document(&mut owner_slot.session, false);
-        }
+    }
+    let target_tab = chat.target_tab().unwrap_or(owner_tab);
+    if target_tab == active_tab {
+        chat.disconnect_document(&mut app.session, false);
+    } else if let Some(target_slot) = app.docs.slot_for_tab_mut(target_tab) {
+        chat.disconnect_document(&mut target_slot.session, false);
+        release_background_forms_for_tab(app, target_tab);
+    } else if let Some(owner_slot) = app.docs.slot_for_tab_mut(owner_tab) {
+        chat.disconnect_document(&mut owner_slot.session, false);
     }
 }
 

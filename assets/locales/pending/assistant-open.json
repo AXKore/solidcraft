@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.agent_tool.assistant_close": "Close a dedicated assistant",
+    "ui.agent_tool.assistant_open": "Open a dedicated assistant"
+  },
+  "ar": {
+    "ui.agent_tool.assistant_close": "إغلاق مساعد مخصص",
+    "ui.agent_tool.assistant_open": "فتح مساعد مخصص"
+  },
+  "he": {
+    "ui.agent_tool.assistant_close": "סגירת עוזר ייעודי",
+    "ui.agent_tool.assistant_open": "פתיחת עוזר ייעודי"
+  },
+  "ja": {
+    "ui.agent_tool.assistant_close": "専用アシスタントを閉じる",
+    "ui.agent_tool.assistant_open": "専用アシスタントを開く"
+  },
+  "vi": {
+    "ui.agent_tool.assistant_close": "Đóng trợ lý chuyên dụng",
+    "ui.agent_tool.assistant_open": "Mở trợ lý chuyên dụng"
+  },
+  "zh": {
+    "ui.agent_tool.assistant_close": "关闭专用助手",
+    "ui.agent_tool.assistant_open": "打开专用助手"
+  }
+}

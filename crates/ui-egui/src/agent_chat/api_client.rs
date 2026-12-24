@@ -69,7 +69,9 @@ const TEST_TIMEOUT_S: u64 = 60;
 /// Tools the Assistant gate refuses, so the model must not be offered them.
 const HIDDEN_TOOLS: &[&str] = &[
     "agent_cursor",
+    "assistant_close",
     "assistant_list",
+    "assistant_open",
     "assistant_read",
     "assistant_reset",
     "assistant_send",

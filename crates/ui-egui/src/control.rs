@@ -1440,6 +1440,8 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in
         "assistant.send" => with(p, |q| wrap(crate::agent_chat::bridge::send(app, ctx, q))),
         "assistant.stop" => with(p, |q| wrap(crate::agent_chat::bridge::stop(app, q))),
         "assistant.reset" => with(p, |q| wrap(crate::agent_chat::bridge::reset(app, q))),
+        "assistant.open" => with(p, |q| wrap(crate::agent_chat::bridge::open(app, q))),
+        "assistant.close" => with(p, |q| wrap(crate::agent_chat::bridge::close(app, q))),
         "ui.help" => with(p, |q| ui_help(app, ctx, q)),
         "ui.selectOther" => wrap(crate::select_other::control(app, p)),
         "ui.menuPick" => with(p, |q: params::MenuPick| wrap(crate::context_menu::pick(app, &q.item))),
@@ -5043,6 +5045,8 @@ pub(crate) mod tests {
             ("assistant.send", json!({"prompt": "hello"})),
             ("assistant.stop", json!({})),
             ("assistant.reset", json!({})),
+            ("assistant.open", json!({})),
+            ("assistant.close", json!({})),
             ("assistant.wait", json!({})),
         ] {
             let reply = h.call(method, params);
