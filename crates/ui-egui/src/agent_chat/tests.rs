@@ -12338,6 +12338,273 @@ fn dedicated_assistant_shared_descendant_is_write_refused_for_both_owners() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// With one chat kept across tabs, every tab with a dedicated assistant shows that one's status, shown
+/// or behind, and the shown tab the more urgent of its two; a tab with none shows nothing.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn tabs_show_their_dedicated_assistants_status_in_shared_mode() {
+    use super::tab_status::{TabStatus, assistant_overview, tab_statuses};
+    let (mut app, _main_script, _ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    app.agent_chat.state = Some(State::Ready);
+    for _ in 0..2 {
+        crate::documents::open_tab_behind(&mut app, solidcraft_engine::Session::default()).unwrap();
+    }
+    let slot = app.docs.slot_mut(1).unwrap();
+    slot.dedicated_chat = true;
+    slot.agent_chat.dedicated = true;
+    slot.agent_chat.state = Some(State::Busy);
+    // Not a dedicated assistant's: a conversation left from before the tabs shared one.
+    app.docs.slot_mut(2).unwrap().agent_chat.state = Some(State::Busy);
+    assert_eq!(tab_statuses(&app), [None, Some(TabStatus::Working), None]);
+    let overview = assistant_overview(&app);
+    assert!(overview.background_active);
+    assert_eq!((overview.busy_tabs, overview.entries[0].index), (1, 1));
+
+    // The shown tab: its dedicated assistant works while the panel shows Main, and the reverse.
+    open_dedicated_chat(&mut app, None);
+    app.agent_chat.state = Some(State::Busy);
+    switch_chat_view(&mut app, false);
+    assert_eq!(tab_statuses(&app), [Some(TabStatus::Working), Some(TabStatus::Working), None]);
+    app.agent_chat.state = Some(State::Busy);
+    app.docs.active_tab_dedicated_chat.as_deref_mut().unwrap().state = Some(State::Ready);
+    switch_chat_view(&mut app, true);
+    assert_eq!(tab_statuses(&app)[0], Some(TabStatus::Working), "Main, behind the dedicated one shown");
+
+    // Another tab shown: the dedicated assistant left behind keeps its mark.
+    app.agent_chat.state = Some(State::Failed);
+    crate::documents::switch(&mut app, 2);
+    let after = tab_statuses(&app);
+    assert_eq!((after[0], after[1]), (Some(TabStatus::Error), Some(TabStatus::Working)));
+}
+
+/// An Assistant that goes on in another tab is marked there: a dedicated one in its own tab too, where
+/// its conversation is, and Main only where it works.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_tab_an_assistant_works_in_shows_it() {
+    use super::tab_status::{TabStatus, assistant_overview, tab_statuses};
+    let working = Some(TabStatus::Working);
+    let (mut app, _main_script, ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    let owner = app.docs.active_tab();
+    crate::documents::open_tab_behind(&mut app, solidcraft_engine::Session::default()).unwrap();
+    crate::documents::open_tab_behind_at(&mut app, solidcraft_engine::Session::default(), 2).unwrap();
+    let (linked, other) = (app.docs.slot(1).unwrap().tab, app.docs.slot(2).unwrap().tab);
+
+    open_dedicated_chat(&mut app, None);
+    let script = Script::default();
+    app.agent_chat.backend = Some(Box::new(script.clone()));
+    app.agent_chat.state = Some(State::Ready);
+    send(&mut app, &ctx, "work on the linked design".into());
+    assert_eq!(tab_statuses(&app), [working, None, None]);
+    set_dedicated_working_tab(&mut app, owner, linked);
+    assert_eq!(tab_statuses(&app), [working, working, None], "its own tab and the one it went to");
+    switch_chat_view(&mut app, false);
+    assert_eq!(tab_statuses(&app), [working, working, None], "the same with Main in the panel");
+    crate::documents::switch(&mut app, 2);
+    assert_eq!(tab_statuses(&app), [working, working, None], "the same from a third tab");
+    assert_eq!(assistant_overview(&app).busy_tabs, 1, "one Assistant marks both tabs");
+
+    // Main works in the third tab, and stays marked there when another one is shown.
+    app.agent_chat.state = Some(State::Ready);
+    send(&mut app, &ctx, "main".into());
+    assert_eq!(app.agent_chat.target_tab(), Some(other));
+    crate::documents::switch(&mut app, 1);
+    assert_eq!(tab_statuses(&app), [working, working, working]);
+    assert_eq!(assistant_overview(&app).busy_tabs, 2, "dedicated and Main both work");
+
+    // Its turn over, the dedicated one is marked in its own tab only.
+    ended(&script, "");
+    poll(&mut app, &ctx);
+    assert_eq!(tab_statuses(&app), [Some(TabStatus::Done), None, working]);
+}
+
+/// An Assistant marking both its own tab and a linked tab counts once in the overview; a tab with
+/// several Assistants shows the most urgent one and that Assistant's stage; a shared Main turn whose
+/// target tab closed falls back to the shown tab.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn overview_deduplicates_linked_assistant_and_picks_urgent_winner() {
+    use super::tab_status::{TabStatus, assistant_overview, tab_statuses};
+    let (mut app, _main_script, ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    let owner = app.docs.active_tab();
+    crate::documents::open_tab_behind(&mut app, solidcraft_engine::Session::default()).unwrap();
+    crate::documents::open_tab_behind_at(&mut app, solidcraft_engine::Session::default(), 2).unwrap();
+    let (linked, closed) = (app.docs.slot(1).unwrap().tab, app.docs.slot(2).unwrap().tab);
+
+    // Dedicated assistant (tab 0) works on linked tab 1 with a stage set.
+    open_dedicated_chat(&mut app, None);
+    let script = Script::default();
+    app.agent_chat.backend = Some(Box::new(script));
+    app.agent_chat.state = Some(State::Ready);
+    send(&mut app, &ctx, "work on the linked design".into());
+    app.agent_chat.turn.as_mut().unwrap().current_stage = Some("Drilling holes".into());
+    set_dedicated_working_tab(&mut app, owner, linked);
+
+    let overview = assistant_overview(&app);
+    assert_eq!(overview.busy_tabs, 1, "one working Assistant marks two tabs");
+    let stage_for = |index| overview.entries.iter().find(|entry| entry.index == index).and_then(|entry| entry.stage.as_deref());
+    assert_eq!(stage_for(0), Some("Drilling holes"));
+    assert_eq!(stage_for(1), Some("Drilling holes"));
+
+    // A pending approval on that same dedicated assistant marks both tabs Waiting(1) but counts once.
+    app.agent_chat.items.push(Item::Permission { key: 1, title: "batch".into(), options: Vec::new(), answer: None, plan: None });
+    assert_eq!(tab_statuses(&app), [Some(TabStatus::Waiting(1)), Some(TabStatus::Waiting(1)), None]);
+    let overview = assistant_overview(&app);
+    assert_eq!((overview.waiting_total, overview.busy_tabs), (1, 0), "one waiting Assistant marks two tabs");
+
+    // Urgency on one tab: Main (Working, with its own stage) loses to Dedicated (Waiting(1)) on tab 0,
+    // while Dedicated's stage does not leak from Main.
+    switch_chat_view(&mut app, false);
+    app.agent_chat.state = Some(State::Ready);
+    send(&mut app, &ctx, "main".into());
+    assert_eq!(app.agent_chat.target_tab(), Some(owner));
+    app.agent_chat.turn.as_mut().unwrap().current_stage = Some("Main step".into());
+    assert_eq!(tab_statuses(&app), [Some(TabStatus::Waiting(1)), Some(TabStatus::Waiting(1)), None]);
+    let overview = assistant_overview(&app);
+    assert_eq!((overview.waiting_total, overview.busy_tabs), (1, 0));
+    let tab0 = overview.entries.iter().find(|entry| entry.index == 0).unwrap();
+    assert_eq!((tab0.status, tab0.stage.as_deref()), (Some(TabStatus::Waiting(1)), Some("Drilling holes")));
+
+    // Reverse on tab 0: Dedicated is Working, Main is Waiting(1) on tab 0 -> Main wins there,
+    // while Dedicated stays Working on linked tab 1 (so both distinct Assistants are counted).
+    app.docs.active_tab_dedicated_chat.as_deref_mut().unwrap().items.clear();
+    app.agent_chat.items.push(Item::Permission { key: 2, title: "batch".into(), options: Vec::new(), answer: None, plan: None });
+    assert_eq!(tab_statuses(&app), [Some(TabStatus::Waiting(1)), Some(TabStatus::Working), None]);
+    let overview = assistant_overview(&app);
+    assert_eq!((overview.waiting_total, overview.busy_tabs), (1, 1));
+    let tab0 = overview.entries.iter().find(|entry| entry.index == 0).unwrap();
+    assert_eq!((tab0.status, tab0.stage.as_deref()), (Some(TabStatus::Waiting(1)), Some("Main step")));
+    let tab1 = overview.entries.iter().find(|entry| entry.index == 1).unwrap();
+    assert_eq!((tab1.status, tab1.stage.as_deref()), (Some(TabStatus::Working), Some("Drilling holes")));
+
+    // Shared Main whose target_tab points to a closed tab falls back to the shown tab (docs.active).
+    app.agent_chat.items.clear();
+    crate::documents::close(&mut app, 2, true);
+    assert!(app.docs.tab_index(closed).is_none());
+    crate::documents::switch(&mut app, 1);
+    app.agent_chat.turn.as_mut().unwrap().target_tab = Some(closed);
+    app.agent_chat.items.push(Item::Permission { key: 3, title: "batch".into(), options: Vec::new(), answer: None, plan: None });
+    assert_eq!(tab_statuses(&app), [Some(TabStatus::Working), Some(TabStatus::Waiting(1))], "closed target_tab falls back to docs.active");
+}
+
+/// Two dedicated assistants opening tabs alternately keep their tabs grouped side by side right
+/// after their own owner tab without moving focus; already-grouped tabs keep their internal order;
+/// targeting a tab opened far away pulls it to the end of the block without moving another owner.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dedicated_tabs_group_side_by_side_and_keep_focus() {
+    let tab_order = |app: &SolveApp| (0..app.docs.count()).filter_map(|i| app.docs.tab_id_at(i)).collect::<Vec<_>>();
+    let (mut app, _main_script, ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    let owner_a = app.docs.active_tab();
+    open_dedicated_chat(&mut app, None);
+    let script_a = Script::default();
+    app.agent_chat.backend = Some(Box::new(script_a));
+    app.agent_chat.state = Some(State::Ready);
+    send(&mut app, &ctx, "a".into());
+    let turn_a = app.agent_chat.active_turn().expect("turn A");
+
+    crate::documents::open_tab(&mut app, solidcraft_engine::Session::default()).unwrap();
+    let owner_b = app.docs.active_tab();
+    open_dedicated_chat(&mut app, None);
+    let script_b = Script::default();
+    app.agent_chat.backend = Some(Box::new(script_b));
+    app.agent_chat.state = Some(State::Ready);
+    send(&mut app, &ctx, "b".into());
+    let turn_b = app.agent_chat.active_turn().expect("turn B");
+
+    let open_for = |app: &mut SolveApp, owner: u64, turn: &Arc<std::sync::atomic::AtomicBool>| {
+        let at = dedicated_group_insert_at(app, owner).expect("insert position");
+        crate::documents::open_tab_behind_at(app, solidcraft_engine::Session::default(), at).unwrap();
+        let tab_id = app.docs.tab_id_at(at).expect("new tab id");
+        record_dedicated_opened_tab(app, turn, tab_id);
+        tab_id
+    };
+
+    let a1 = open_for(&mut app, owner_a, &turn_a);
+    let b1 = open_for(&mut app, owner_b, &turn_b);
+    let a2 = open_for(&mut app, owner_a, &turn_a);
+    let b2 = open_for(&mut app, owner_b, &turn_b);
+    assert_eq!(tab_order(&app), [owner_a, a1, a2, owner_b, b1, b2]);
+    assert_eq!(app.docs.current_tab(), owner_b, "opening behind keeps focus on owner B");
+
+    // Targeting tabs already inside A's contiguous block preserves their internal order.
+    set_dedicated_working_tab(&mut app, owner_a, a1);
+    assert_eq!(tab_order(&app), [owner_a, a1, a2, owner_b, b1, b2]);
+    set_dedicated_working_tab(&mut app, owner_a, a2);
+    assert_eq!(tab_order(&app), [owner_a, a1, a2, owner_b, b1, b2]);
+
+    // Moving A's working tab pulls far_left, then far_right, to the end of A's block without moving B.
+    crate::documents::open_tab_behind_at(&mut app, solidcraft_engine::Session::default(), 0).unwrap();
+    let far_left = app.docs.tab_id_at(0).unwrap();
+    let end = app.docs.count();
+    crate::documents::open_tab_behind_at(&mut app, solidcraft_engine::Session::default(), end).unwrap();
+    let far_right = app.docs.tab_id_at(end).unwrap();
+    assert_eq!(tab_order(&app), [far_left, owner_a, a1, a2, owner_b, b1, b2, far_right]);
+
+    set_dedicated_working_tab(&mut app, owner_a, far_left);
+    assert_eq!(tab_order(&app), [owner_a, a1, a2, far_left, owner_b, b1, b2, far_right]);
+    set_dedicated_working_tab(&mut app, owner_a, far_right);
+    assert_eq!(tab_order(&app), [owner_a, a1, a2, far_right, far_left, owner_b, b1, b2]);
+    group_tab_with_dedicated(&mut app, owner_a, owner_b);
+    assert_eq!(tab_order(&app), [owner_a, a1, a2, far_right, far_left, owner_b, b1, b2], "another dedicated owner tab never moves");
+    assert_eq!(app.docs.current_tab(), owner_b, "regrouping keeps focus on owner B");
+}
+
+/// `dedicated_group_insert_at` returns the slot right after the contiguous block starting at
+/// `owner_tab`, even when one of the assistant's opened tabs sits before `owner_tab`; moving a tab
+/// from before `owner_tab` lands at the end of that block (including when the block is at the end).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dedicated_group_insert_at_ends_after_contiguous_block_with_tab_before_owner() {
+    let tab_order = |app: &SolveApp| (0..app.docs.count()).filter_map(|i| app.docs.tab_id_at(i)).collect::<Vec<_>>();
+    let (mut app, _main_script, ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    let owner_a = app.docs.active_tab();
+    open_dedicated_chat(&mut app, None);
+    let script_a = Script::default();
+    app.agent_chat.backend = Some(Box::new(script_a));
+    app.agent_chat.state = Some(State::Ready);
+    send(&mut app, &ctx, "a".into());
+    let turn_a = app.agent_chat.active_turn().expect("turn A");
+
+    crate::documents::open_tab_behind_at(&mut app, solidcraft_engine::Session::default(), 0).unwrap();
+    let loose = app.docs.tab_id_at(0).unwrap();
+    crate::documents::open_tab_behind_at(&mut app, solidcraft_engine::Session::default(), 2).unwrap();
+    let a0 = app.docs.tab_id_at(2).unwrap();
+    record_dedicated_opened_tab(&mut app, &turn_a, a0);
+    crate::documents::open_tab_behind_at(&mut app, solidcraft_engine::Session::default(), 3).unwrap();
+    let a1 = app.docs.tab_id_at(3).unwrap();
+    record_dedicated_opened_tab(&mut app, &turn_a, a1);
+
+    // Move a0 before owner_a, then add dedicated owner B and another tab after a1.
+    crate::documents::move_tab(&mut app, 2, 0);
+    crate::documents::open_tab_behind_at(&mut app, solidcraft_engine::Session::default(), 4).unwrap();
+    let owner_b = app.docs.tab_id_at(4).unwrap();
+    let slot_b = app.docs.slot_mut(4).unwrap();
+    slot_b.dedicated_chat = true;
+    slot_b.agent_chat.dedicated = true;
+    crate::documents::open_tab_behind_at(&mut app, solidcraft_engine::Session::default(), 5).unwrap();
+    let other = app.docs.tab_id_at(5).unwrap();
+    assert_eq!(tab_order(&app), [a0, loose, owner_a, a1, owner_b, other]);
+
+    assert_eq!(dedicated_group_insert_at(&app, owner_a), Some(4));
+    set_dedicated_working_tab(&mut app, owner_a, a0);
+    assert_eq!(tab_order(&app), [loose, owner_a, a1, a0, owner_b, other]);
+    assert_eq!(app.docs.current_tab(), owner_a);
+
+    // With owner B at the very end and an empty block, pulling `loose` places it right after B.
+    crate::documents::move_tab(&mut app, 4, 5);
+    assert_eq!(tab_order(&app), [loose, owner_a, a1, a0, other, owner_b]);
+    assert_eq!(dedicated_group_insert_at(&app, owner_b), Some(6));
+    group_tab_with_dedicated(&mut app, owner_b, loose);
+    assert_eq!(tab_order(&app), [owner_a, a1, a0, other, owner_b, loose]);
+    assert_eq!(app.docs.current_tab(), owner_a);
+}
+
 /// Clicking `+ Dedicated` is cleanly refused when the active tab already lies inside another
 /// active dedicated assistant's subtree OR when the active tab's linked subtree already contains
 /// another dedicated tab (#25499).

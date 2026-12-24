@@ -2842,6 +2842,54 @@ pub(crate) fn dedicated_working_tab(app: &SolveApp, owner_tab: u64) -> Option<u6
     dedicated_chat_for_owner(app, owner_tab).map(|chat| chat.target_tab().unwrap_or(owner_tab))
 }
 
+fn is_dedicated_owner_tab(app: &SolveApp, index: usize) -> bool {
+    if index == app.docs.active { app.docs.active_dedicated_chat } else { app.docs.slot(index).is_some_and(|slot| slot.dedicated_chat) }
+}
+
+fn tab_belongs_to_dedicated_group(chat: &AgentChat, tab_id: u64) -> bool {
+    chat.opened_tabs.contains(&tab_id) || chat.target_tab() == Some(tab_id)
+}
+
+/// Tab strip index just after the contiguous block of tabs belonging to `owner_tab`'s dedicated
+/// assistant (opened tabs and its current target tab, stopping before any other dedicated owner).
+pub(crate) fn dedicated_group_insert_at(app: &SolveApp, owner_tab: u64) -> Option<usize> {
+    let chat = dedicated_chat_for_owner(app, owner_tab)?;
+    let owner_idx = app.docs.tab_index(owner_tab)?;
+    let mut end = owner_idx + 1;
+    while end < app.docs.count()
+        && !is_dedicated_owner_tab(app, end)
+        && app.docs.tab_id_at(end).is_some_and(|id| tab_belongs_to_dedicated_group(chat, id))
+    {
+        end += 1;
+    }
+    Some(end)
+}
+
+/// Move `tab_id` to the end of `owner_tab`'s contiguous block right after `owner_tab`, keeping
+/// internal order when it is already there and never moving another dedicated assistant's owner tab.
+pub(crate) fn group_tab_with_dedicated(app: &mut SolveApp, owner_tab: u64, tab_id: u64) {
+    if tab_id == owner_tab || app.docs.save_prompt_busy() {
+        return;
+    }
+    let (cur_idx, insert_at) = {
+        let Some(chat) = dedicated_chat_for_owner(app, owner_tab) else { return };
+        let (Some(owner_idx), Some(cur_idx)) = (app.docs.tab_index(owner_tab), app.docs.tab_index(tab_id)) else { return };
+        if is_dedicated_owner_tab(app, cur_idx) {
+            return;
+        }
+        let already_grouped = cur_idx > owner_idx
+            && (owner_idx + 1..cur_idx)
+                .all(|i| !is_dedicated_owner_tab(app, i) && app.docs.tab_id_at(i).is_some_and(|id| tab_belongs_to_dedicated_group(chat, id)));
+        if already_grouped {
+            return;
+        }
+        let Some(insert_at) = dedicated_group_insert_at(app, owner_tab) else { return };
+        (cur_idx, insert_at)
+    };
+    let to = if cur_idx < insert_at { insert_at - 1 } else { insert_at };
+    crate::documents::move_tab(app, cur_idx, to);
+}
+
 /// Whether any conversation (other than `except_turn`) currently has a live turn targeting `tab`,
 /// regardless of which conversation is displayed in the panel.
 pub(crate) fn any_other_turn_busy_on_tab(app: &SolveApp, tab: u64, except_turn: Option<&Arc<std::sync::atomic::AtomicBool>>) -> bool {
@@ -2877,6 +2925,7 @@ pub(crate) fn set_dedicated_working_tab(app: &mut SolveApp, owner_tab: u64, work
         {
             turn.target_tab = Some(working_tab);
         }
+        group_tab_with_dedicated(app, owner_tab, working_tab);
         return;
     }
     let active_tab = app.docs.current_tab();
@@ -2911,6 +2960,7 @@ pub(crate) fn set_dedicated_working_tab(app: &mut SolveApp, owner_tab: u64, work
     } else if let Some(slot) = app.docs.slot_for_tab_mut(owner_tab) {
         slot.agent_chat = chat;
     }
+    group_tab_with_dedicated(app, owner_tab, working_tab);
 }
 
 pub(crate) fn retarget_dedicated_turn(app: &mut SolveApp, turn: Option<&Arc<std::sync::atomic::AtomicBool>>, new_tab: u64) {
@@ -2922,9 +2972,16 @@ pub(crate) fn retarget_dedicated_turn(app: &mut SolveApp, turn: Option<&Arc<std:
 pub(crate) fn record_dedicated_opened_tab(app: &mut SolveApp, turn: &Arc<std::sync::atomic::AtomicBool>, new_tab: u64) {
     if let Some(owner_tab) = dedicated_owner_tab_for_turn(app, Some(turn))
         && new_tab != owner_tab
-        && let Some(chat) = dedicated_chat_for_owner_mut(app, owner_tab)
     {
-        chat.opened_tabs.insert(new_tab);
+        let inserted = if let Some(chat) = dedicated_chat_for_owner_mut(app, owner_tab) {
+            chat.opened_tabs.insert(new_tab);
+            true
+        } else {
+            false
+        };
+        if inserted {
+            group_tab_with_dedicated(app, owner_tab, new_tab);
+        }
     }
 }
 

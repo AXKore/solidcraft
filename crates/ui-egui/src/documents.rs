@@ -691,6 +691,11 @@ impl Documents {
         if self.active_tab == tab { Some(self.active) } else { self.slots.iter().position(|slot| slot.as_ref().is_some_and(|slot| slot.tab == tab)) }
     }
 
+    /// Stable tab id at strip `index`, without allocating an id for tab 0.
+    pub(crate) fn tab_id_at(&self, index: usize) -> Option<u64> {
+        if index == self.active { (self.active_tab != 0).then_some(self.active_tab) } else { self.slot(index).map(|slot| slot.tab) }
+    }
+
     /// The designs in the tabs not shown.
     pub(crate) fn background(&self) -> impl Iterator<Item = &Session> {
         self.slots.iter().filter_map(Option::as_ref).map(|slot| &slot.session)
@@ -3446,6 +3451,7 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
             };
             crate::agent_chat::set_dedicated_working_tab(app, owner_tab, target_tab_id);
             app.home.open = false;
+            let at = app.docs.tab_index(target_tab_id).unwrap_or(at);
             let s = open_sessions(app)[at];
             let background = at != app.docs.active;
             return reply(serde_json::to_value(DocumentActivateResult {
@@ -3470,6 +3476,7 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
         } else {
             crate::agent_chat::rebind_turn_to_background_tab(app, tab_id);
         }
+        let at = app.docs.tab_index(tab_id).unwrap_or(at);
         let sessions = open_sessions(app);
         let s = &sessions[at];
         // Not shown: the reply says so, so the next refused command is no surprise.

@@ -1245,9 +1245,11 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> Option<Result<(), String
         return match reused {
             Ok(None) => None,
             Ok(Some(idx)) => {
-                if let Some(tab_id) = crate::documents::tab_id_at_index(app, idx) {
+                let tab_id = crate::documents::tab_id_at_index(app, idx);
+                if let Some(tab_id) = tab_id {
                     crate::agent_chat::retarget_dedicated_turn(app, request.chat_turn.as_ref(), tab_id);
                 }
+                let idx = tab_id.and_then(|id| app.docs.tab_index(id)).unwrap_or(idx);
                 let sessions = crate::documents::open_sessions(app);
                 if let Some(s) = sessions.get(idx) {
                     request.answer(Ok(json!({"path": request.path, "features": s.doc.features.len(),
@@ -2865,7 +2867,15 @@ fn behind(app: &mut SolveApp, mut running: Running) {
     app.docs.opening_scope = request.link_scope();
     let opened = match request.new_tab_at {
         Some(at) => crate::documents::open_tab_behind_at(app, made.session, at),
-        None => crate::documents::open_tab_behind(app, made.session),
+        None => {
+            if let Some(owner_tab) = crate::agent_chat::dedicated_owner_tab_for_turn(app, request.chat_turn.as_ref())
+                && let Some(at) = crate::agent_chat::dedicated_group_insert_at(app, owner_tab)
+            {
+                crate::documents::open_tab_behind_at(app, made.session, at)
+            } else {
+                crate::documents::open_tab_behind(app, made.session)
+            }
+        }
     };
     app.docs.opening_scope = None;
     let rebind_agent_tab = request.kind == Kind::Open
@@ -3121,7 +3131,13 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                             crate::agent_chat::with_tool_request(app, request.chat_turn.as_ref(), |app| match request.new_tab_at {
                                 Some(at) => crate::documents::open_tab_at(app, made.session, at).map_err(|e| app.set_status(e, true)).is_ok(),
                                 None if request.new_tab || crate::agent_chat::turn_is_dedicated(app, request.chat_turn.as_ref()) => {
-                                    crate::documents::adopt_in_new_tab(app, made.session)
+                                    if let Some(owner_tab) = crate::agent_chat::dedicated_owner_tab_for_turn(app, request.chat_turn.as_ref())
+                                        && let Some(at) = crate::agent_chat::dedicated_group_insert_at(app, owner_tab)
+                                    {
+                                        crate::documents::open_tab_at(app, made.session, at).map_err(|e| app.set_status(e, true)).is_ok()
+                                    } else {
+                                        crate::documents::adopt_in_new_tab(app, made.session)
+                                    }
                                 }
                                 None if app.preferences.agent_shared_session
                                     && request.chat_turn.is_some()
