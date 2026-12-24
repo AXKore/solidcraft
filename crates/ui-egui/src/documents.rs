@@ -3656,9 +3656,39 @@ fn mru_next_tab(app: &SolveApp, closing_index: usize) -> usize {
         .unwrap_or_else(|| if closing_index + 1 < app.docs.count() { closing_index + 1 } else { closing_index - 1 })
 }
 
-/// Why the Assistant keeps background tab `tab_id` from closing, if it does. `own_turn`: the request
-/// comes from the shown conversation's running turn, which may close the tab it is attached to.
-fn assistant_close_refusal(app: &SolveApp, slot: &DocSlot, tab_id: u64, own_turn: bool) -> Option<String> {
+/// Whether a conversation of the window other than `own_turn`'s works on `tab_id`: the one shown, or
+/// the Main Assistant set aside while the panel shows a dedicated one. Closing the tab would stop it.
+fn another_turn_works_on(app: &SolveApp, tab_id: u64, own_turn: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>) -> bool {
+    [&app.agent_chat, crate::agent_chat::main_chat(app)].into_iter().any(|chat| {
+        chat.is_busy_on_tab(tab_id) && !own_turn.is_some_and(|own| chat.active_turn().is_some_and(|active| std::sync::Arc::ptr_eq(&active, own)))
+    })
+}
+
+const ASSISTANT_WORKS_ON_TAB: &str = "cannot close a design tab while an Assistant turn is working on it: the running turn is attached to that tab";
+
+/// The tab the Main Assistant goes on in when it closes background tab `closing`, which it worked
+/// on: the one shown, or, when that one belongs to a dedicated assistant, the last one shown that
+/// does not.
+fn main_goes_on_in(app: &mut SolveApp, closing: u64) -> u64 {
+    let shown = app.docs.active_tab();
+    if !app.docs.active_dedicated_chat {
+        return shown;
+    }
+    let recent = app.docs.recent_tabs.iter().rev().copied();
+    recent
+        .chain(app.docs.background_slots().map(|slot| slot.tab))
+        .find(|&tab| tab != closing && app.docs.slot_for_tab(tab).is_some_and(|slot| !slot.dedicated_chat))
+        .unwrap_or(shown)
+}
+
+/// Why the Assistant keeps background tab `tab_id` from closing, if it does. `own_turn`: the turn
+/// that sent the request, when it is attached to that tab, which it may close.
+fn assistant_close_refusal(
+    app: &SolveApp,
+    slot: &DocSlot,
+    tab_id: u64,
+    own_turn: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Option<String> {
     if let Some(call) = slot.jobs.chat_jobs.chat_work_label() {
         return Some(format!(
             "cannot close a design tab while an Assistant call is still running or waiting on it (`{call}`); close it once that call has answered"
@@ -3667,8 +3697,8 @@ fn assistant_close_refusal(app: &SolveApp, slot: &DocSlot, tab_id: u64, own_turn
     if slot.agent_chat.has_active_turn() {
         return Some("cannot close a design tab while its own Assistant conversation has a message running".into());
     }
-    if !own_turn && app.agent_chat.is_busy_on_tab(tab_id) {
-        return Some("cannot close a design tab while an Assistant turn is working on it: the running turn is attached to that tab".into());
+    if another_turn_works_on(app, tab_id, own_turn) {
+        return Some(ASSISTANT_WORKS_ON_TAB.into());
     }
     None
 }
@@ -3706,10 +3736,10 @@ pub(crate) fn close_clean_tab(
     {
         return Err("the targeted document changed; nothing was closed".into());
     }
-    let own_turn = turn.filter(|t| {
-        t.load(std::sync::atomic::Ordering::Relaxed) && app.agent_chat.active_turn().is_some_and(|active| std::sync::Arc::ptr_eq(&active, t))
-    });
-    if let Some(reason) = assistant_close_refusal(app, slot, tab_id, own_turn.is_some()) {
+    // Whichever conversation runs it: the one shown, the Main Assistant set aside while the panel
+    // shows a dedicated one, or another tab's.
+    let own_turn = turn.filter(|t| t.load(std::sync::atomic::Ordering::Relaxed) && crate::agent_chat::turn_target_tab(app, t) == Some(tab_id));
+    if let Some(reason) = assistant_close_refusal(app, slot, tab_id, own_turn) {
         return Err(reason);
     }
     if let Some(path) = slot.session.path.as_deref()
@@ -3731,18 +3761,24 @@ pub(crate) fn close_clean_tab(
     }
     let closed = slot.session.document_id.clone();
     // The turn closing the tab it works on goes on in the tab shown after the close, as when it
-    // shows that design first; otherwise the close would wait for the user to confirm it.
-    if let Some(turn) = own_turn
-        && app.agent_chat.is_busy_on_tab(tab_id)
-    {
-        let landing = activate_after.unwrap_or_else(|| app.docs.active_tab());
+    // shows that design first; otherwise the close would end it, or wait for the user to confirm
+    // it. A dedicated assistant goes back to its own tab, as does the conversation of a tab behind.
+    if let Some(turn) = own_turn {
+        let of_tab = |slot: &&DocSlot| slot.agent_chat.active_turn().is_some_and(|active| std::sync::Arc::ptr_eq(&active, turn));
+        let landing = crate::agent_chat::dedicated_owner_tab_for_turn(app, Some(turn))
+            .or(activate_after)
+            .or_else(|| app.docs.background_slots().find(of_tab).map(|slot| slot.tab))
+            .unwrap_or_else(|| main_goes_on_in(app, tab_id));
         crate::agent_chat::rebind_turn_to_background_tab_for(app, turn, landing);
     }
+    // An Assistant that does not show the tabs it opens does not change the tab shown either: it
+    // goes on in that design behind, as after its `document.activate`.
+    let shows = turn.is_none_or(|_| app.preferences.agent_follow_opened_tabs);
     close_with_next(app, at, false, discard, None);
     if app.docs.tab_open(tab_id) {
         return Err("the targeted design could not be closed".into());
     }
-    if let Some(target_tab) = activate_after
+    if let Some(target_tab) = activate_after.filter(|_| shows)
         && let Some(new_idx) = app.docs.tab_index(target_tab)
         && new_idx != app.docs.active
     {
@@ -3807,6 +3843,10 @@ pub(crate) fn close_clean(app: &mut SolveApp, p: &Value) -> Result<Value, String
         }
         if dirty(app, at) {
             return Err("the design has unsaved changes; save it before document.close".into());
+        }
+        // Its own turn is not the Main Assistant's, which the close would stop.
+        if crate::agent_chat::main_chat(app).is_busy_on_tab(target_tab_id) {
+            return Err(ASSISTANT_WORKS_ON_TAB.into());
         }
         let was_active = at == app.docs.active;
         let closed = open_sessions(app)[at].document_id.clone();
@@ -3926,7 +3966,16 @@ pub(crate) fn tab_assistant_busy(app: &SolveApp, i: usize) -> bool {
     }
     let tab_id = if i == app.docs.active || app.docs.slots.is_empty() { app.docs.current_tab() } else { app.docs.slot(i).map_or(0, |slot| slot.tab) };
     if app.preferences.agent_shared_session {
-        return app.agent_chat.is_busy_on_tab(tab_id)
+        // The tab's own dedicated assistant ends with it, wherever it works.
+        let dedicated = if i != app.docs.active {
+            app.docs.slot(i).filter(|slot| slot.dedicated_chat).map(|slot| &slot.agent_chat)
+        } else if app.docs.active_dedicated_chat && app.docs.viewing_dedicated {
+            Some(&app.agent_chat)
+        } else {
+            app.docs.active_tab_dedicated_chat.as_deref()
+        };
+        return dedicated.is_some_and(|chat| chat.has_active_turn())
+            || another_turn_works_on(app, tab_id, None)
             || (i == app.docs.active
                 && (app.agent_chat.state() == crate::agent_chat::State::Busy || app.agent_chat.has_active_turn())
                 && app.agent_chat.target_tab().is_none());
