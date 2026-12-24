@@ -715,6 +715,18 @@ fn connect_background(app: &mut SolveApp, index: usize, ctx: &egui::Context) {
 #[cfg(target_arch = "wasm32")]
 fn connect_background(_app: &mut SolveApp, _index: usize, _ctx: &egui::Context) {}
 
+/// Whether the Main Assistant holds an unsent draft or an unanswered approval/question, so an
+/// external prompt to a dedicated assistant should not pull the panel away from Main.
+fn main_has_draft_or_question(app: &SolveApp) -> bool {
+    let main = super::main_chat(app);
+    !main.input.trim().is_empty()
+        || !main.attachments.is_empty()
+        || !main.loading.is_empty()
+        || main.pending_edit.is_some()
+        || main.waiting() > 0
+        || main.items.iter().any(|i| matches!(i, Item::Approval { answer: None, .. } | Item::Permission { answer: None, .. }))
+}
+
 /// `assistant.send {prompt, document?, conversation?}`: send `prompt` to the selected conversation
 /// on the tab: its turn starts now when ready, queues behind a running turn, and an Assistant that
 /// is not running is started first. Refused while the person has messages waiting in it, while it
@@ -756,6 +768,11 @@ pub(crate) fn send(app: &mut SolveApp, ctx: &egui::Context, q: AssistantSend) ->
         }
         with_resolved_conversation(app, tab, q.conversation, target, shared, |chat, _| retract_if_failed(chat, at)).ok_or_else(gone)??;
     }
+    if tab.active && target == WaitConversation::Dedicated && !main_has_draft_or_question(app) {
+        super::switch_chat_view(app, true);
+    }
+    let now = self::tabs(app);
+    let tab = now.iter().find(|t| t.tab_id == tab.tab_id).ok_or_else(gone)?;
     let mut out = with_resolved_conversation(app, tab, q.conversation, target, shared, |chat, session| info(chat, session, tab, shared, true))
         .ok_or_else(gone)?;
     put(&mut out, "status", json!(status));
@@ -2837,5 +2854,143 @@ mod tests {
             .expect("reads per-tab conversation");
         assert!(snap["items"].as_array().unwrap().iter().any(|i| i["text"] == "per tab"), "{snap}");
         let _ = ctx;
+    }
+
+    #[test]
+    fn send_to_dedicated_switches_active_panel_unless_main_has_draft_or_question() {
+        let (mut app, _main_probe, ctx) = fixture();
+        app.preferences.agent_shared_session = true;
+        crate::agent_chat::open_dedicated_chat(&mut app, None);
+        let ded_probe = Probe::default();
+        app.agent_chat.backend = Some(Box::new(ded_probe.clone()));
+        app.agent_chat.state = Some(State::Ready);
+
+        // Sending to the active tab's parked Dedicated switches the panel from Main to Dedicated.
+        crate::agent_chat::switch_chat_view(&mut app, false);
+        assert!(!app.docs.viewing_dedicated);
+        let switched =
+            send(&mut app, &ctx, AssistantSend { prompt: "first ded".into(), document: None, conversation: Some(ConversationParam::Dedicated) })
+                .expect("send switches to Dedicated");
+        assert!(app.docs.viewing_dedicated);
+        assert_eq!(switched["dedicated_chat"], true, "{switched}");
+        assert_eq!(ded_probe.calls(), ["prompt: first ded"]);
+
+        // Already on Dedicated view: another send succeeds and keeps Dedicated shown.
+        app.agent_chat.state = Some(State::Ready);
+        send(&mut app, &ctx, AssistantSend { prompt: "second ded".into(), document: None, conversation: Some(ConversationParam::Dedicated) })
+            .expect("send while already Dedicated");
+        assert!(app.docs.viewing_dedicated);
+
+        // Non-empty draft or pending edit in Main keeps the panel on Main and delivers to Dedicated.
+        crate::agent_chat::switch_chat_view(&mut app, false);
+        app.docs.active_tab_dedicated_chat.as_deref_mut().unwrap().state = Some(State::Ready);
+        app.agent_chat.input = "unfinished note".into();
+        let kept_draft =
+            send(&mut app, &ctx, AssistantSend { prompt: "behind draft".into(), document: None, conversation: Some(ConversationParam::Dedicated) })
+                .expect("send succeeds behind Main draft");
+        assert!(!app.docs.viewing_dedicated);
+        assert_eq!(app.agent_chat.input, "unfinished note");
+        assert_eq!(kept_draft["dedicated_chat"], true, "{kept_draft}");
+
+        app.agent_chat.input.clear();
+        app.agent_chat.pending_edit = Some((0, "editing".into()));
+        app.docs.active_tab_dedicated_chat.as_deref_mut().unwrap().state = Some(State::Ready);
+        send(&mut app, &ctx, AssistantSend { prompt: "behind edit".into(), document: None, conversation: Some(ConversationParam::Dedicated) })
+            .expect("send succeeds behind Main pending edit");
+        assert!(!app.docs.viewing_dedicated);
+        app.agent_chat.pending_edit = None;
+
+        // Unanswered question / approval on Main keeps the panel on Main and delivers to Dedicated.
+        app.agent_chat.items.push(Item::Permission { key: 1, title: "allow?".into(), options: vec![], answer: None, plan: None });
+        app.docs.active_tab_dedicated_chat.as_deref_mut().unwrap().state = Some(State::Ready);
+        send(&mut app, &ctx, AssistantSend { prompt: "behind permission".into(), document: None, conversation: Some(ConversationParam::Dedicated) })
+            .expect("send succeeds behind Main question");
+        assert!(!app.docs.viewing_dedicated);
+        app.agent_chat.items.clear();
+
+        app.agent_chat.items.push(Item::Approval { id: 2, title: "apply?".into(), tool: "solid.box".into(), answer: None });
+        app.docs.active_tab_dedicated_chat.as_deref_mut().unwrap().state = Some(State::Ready);
+        send(&mut app, &ctx, AssistantSend { prompt: "behind approval".into(), document: None, conversation: Some(ConversationParam::Dedicated) })
+            .expect("send succeeds behind Main approval");
+        assert!(!app.docs.viewing_dedicated);
+        assert_eq!(
+            ded_probe.calls(),
+            [
+                "prompt: first ded",
+                "prompt: second ded",
+                "prompt: behind draft",
+                "prompt: behind edit",
+                "prompt: behind permission",
+                "prompt: behind approval",
+            ]
+        );
+    }
+
+    #[test]
+    fn send_to_dedicated_keeps_view_on_background_tab_refusal_and_preplaced_wait() {
+        let (mut app, _main_probe, ctx) = fixture();
+        app.preferences.agent_shared_session = true;
+        app.session.doc_mut().name = "Shown".into();
+        crate::agent_chat::open_dedicated_chat(&mut app, None);
+        let ded_probe = Probe::default();
+        app.agent_chat.backend = Some(Box::new(ded_probe.clone()));
+        app.agent_chat.state = Some(State::Busy);
+
+        // Background tab with its own dedicated assistant.
+        let mut bg = Session::default();
+        bg.doc_mut().name = "Behind".into();
+        crate::documents::open_tab(&mut app, bg).unwrap();
+        crate::agent_chat::open_dedicated_chat(&mut app, None);
+        let behind_probe = Probe::default();
+        app.agent_chat.backend = Some(Box::new(behind_probe.clone()));
+        app.agent_chat.state = Some(State::Ready);
+        crate::documents::switch(&mut app, 0);
+        crate::agent_chat::switch_chat_view(&mut app, false);
+        assert_eq!(app.docs.active, 0);
+        assert!(!app.docs.viewing_dedicated);
+
+        // 1. Sending to a background tab's Dedicated switches neither the active tab nor Main view.
+        send(&mut app, &ctx, AssistantSend { prompt: "bg ded".into(), document: doc("Behind"), conversation: Some(ConversationParam::Dedicated) })
+            .expect("background dedicated send succeeds");
+        assert_eq!(app.docs.active, 0);
+        assert!(!app.docs.viewing_dedicated);
+        assert_eq!(behind_probe.calls(), ["prompt: bg ded"]);
+
+        // 2. Refused sends never switch Main view to Dedicated (including failed connect on State::Off).
+        assert!(
+            send(&mut app, &ctx, AssistantSend { prompt: "   ".into(), document: None, conversation: Some(ConversationParam::Dedicated) }).is_err()
+        );
+        assert!(!app.docs.viewing_dedicated);
+        if let Some(d) = app.docs.active_tab_dedicated_chat.as_deref_mut() {
+            d.backend = None;
+            d.state = Some(State::Off);
+        }
+        assert!(
+            send(&mut app, &ctx, AssistantSend { prompt: "fail connect".into(), document: None, conversation: Some(ConversationParam::Dedicated) })
+                .is_err()
+        );
+        assert!(!app.docs.viewing_dedicated);
+
+        // 3. `assistant.wait` parked before `send` stays bound to Dedicated after view switches.
+        if let Some(d) = app.docs.active_tab_dedicated_chat.as_deref_mut() {
+            d.backend = Some(Box::new(ded_probe));
+            d.state = Some(State::Busy);
+        }
+        let (wait_early, rx) = wait_req(
+            &mut app,
+            &ctx,
+            AssistantWait { document: doc("Shown"), conversation: Some(ConversationParam::Dedicated), timeout_ms: Some(10_000), ..empty_wait() },
+        );
+        assert!(wait_early.expect("dedicated wait accepted").is_none());
+        let queued =
+            send(&mut app, &ctx, AssistantSend { prompt: "while waited".into(), document: None, conversation: Some(ConversationParam::Dedicated) })
+                .expect("queued send switches view");
+        assert_eq!(queued["status"], "queued");
+        assert!(app.docs.viewing_dedicated);
+
+        app.agent_chat.state = Some(State::Ready);
+        poll_waits(&mut app, &ctx);
+        let settled = rx.try_recv().expect("pre-placed wait settles after switch");
+        assert_eq!(settled["result"]["queued"], 1, "{settled}");
     }
 }
