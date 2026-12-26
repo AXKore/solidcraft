@@ -3307,6 +3307,46 @@ fn lengthening_a_profile_moves_its_dimensioned_chamfer_along_with_the_end() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// A turned part's profile with a bevel of size `c` at the end of its top line, whose length `L` and
+/// height `r` are user parameters, extruded 5 mm. Changing both in one go keeps the bevel on its
+/// side, in either order of the names, and so does typing the old values back one by one. The
+/// volumes are those of the rectangle `L + c` by `r` less the bevel's triangle, 5 mm thick.
+#[test]
+fn two_values_changed_together_keep_a_bevel_on_its_side_there_and_back() {
+    let c = 1.683;
+    let expected = |l: f64, r: f64| 5.0 * ((l + c) * r - c * c / 2.0);
+    for ((l0, r0), (l1, r1)) in [((20.902, 9.677), (45.984, 14.515)), ((45.984, 14.515), (20.902, 9.677))] {
+        let mut s = Session::default();
+        for (name, value) in [("r", r0), ("L", l0), ("c", c)] {
+            run(&mut s, "parameters.add", json!({"name": name, "expression": format!("{value} mm")}));
+        }
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+        let corners = [[0.0, 0.0], [0.0, r0], [l0, r0], [l0 + c, r0 - c], [l0 + c, 0.0]];
+        run(&mut s, "sketch.line", json!({"points": corners, "closed": true, "infer": false}));
+        run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.start", "b": "origin"}));
+        for (line, mode) in [("l1", "vertical"), ("l2", "horizontal"), ("l4", "vertical"), ("l5", "horizontal")] {
+            run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": line, "mode": mode}));
+        }
+        for (line, value) in [("l1", "r"), ("l2", "L"), ("l3", "c*sqrt(2)"), ("l4", "r-c")] {
+            run(&mut s, "sketch.dimension", json!({"entities": [line], "value": value}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "P", "distance": 5, "operation": "new", "body_name": "Q"}));
+        let mm = |v: f64| format!("{v} mm");
+        let is = |s: &mut Session, l: f64, r: f64, when: &str| {
+            let (now, want) = (volume(s), expected(l, r));
+            assert!((now - want).abs() < 1e-6 * want, "L {l0} r {r0} to L {l1} r {r1}, {when}: {now}, not {want}");
+        };
+        is(&mut s, l0, r0, "as drawn");
+        let both = run(&mut s, "parameters.change", json!({"changes": {"L": mm(l1), "r": mm(r1)}}));
+        is(&mut s, l1, r1, "both changed");
+        assert!(both.get("sketch_notes").is_none(), "no corner turned: {both}");
+        run(&mut s, "parameters.change", json!({"name": "L", "expression": mm(l0)}));
+        run(&mut s, "parameters.change", json!({"name": "r", "expression": mm(r0)}));
+        is(&mut s, l0, r0, "typed back");
+    }
+}
+
 /// An end face made longer than the wall's top turns the chamfer's corner over on purpose (the
 /// bevel becomes a bump): the solve keeps the only solution there is, and says so in `sketch_notes`,
 /// naming the sketch, the dimension and where, and asking to check it, without warning on the
