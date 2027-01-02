@@ -47,6 +47,12 @@ pub enum SurfaceDirection {
     /// The face's own normal: each point of the curve goes to its foot on the face's surface,
     /// its nearest point there.
     FaceNormal,
+    /// The X axis of the design: each point of the curve moves parallel to it to the face.
+    X,
+    /// The Y axis of the design.
+    Y,
+    /// The Z axis of the design.
+    Z,
 }
 
 impl SurfaceDirection {
@@ -2640,6 +2646,26 @@ impl Sketch {
             link.curve_edges = if keep { edges } else { Vec::new() };
         }
         Ok(update)
+    }
+
+    /// How many separate outlines link `id` holds, a hole's not counted: one for a projected face,
+    /// one for each piece of a face a cut left in several. `None` when its lines, arcs and circles
+    /// do not close, or it holds other curves.
+    pub fn link_outlines(&self, id: &str) -> Option<usize> {
+        let points = self.link_points(id);
+        let local = |p: usize| points.binary_search(&p).ok();
+        let curves: Vec<LCurve> = self
+            .link_curves(id)
+            .into_iter()
+            .map(|i| match self.curves.get(i).map(|c| &c.kind)? {
+                CurveKind::Line { a, b } => Some(LCurve::Line(local(*a)?, local(*b)?)),
+                CurveKind::Circle { c, r } => Some(LCurve::Circle(local(*c)?, *r)),
+                CurveKind::Arc { c, a, b } => Some(LCurve::Arc(local(*c)?, local(*a)?, local(*b)?)),
+                _ => None,
+            })
+            .collect::<Option<_>>()?;
+        let at: Vec<Vec2> = points.iter().map(|p| self.points.get(*p).map(|p| p.pos)).collect::<Option<_>>()?;
+        loops::outlines(&curves, &at)
     }
 
     /// Link `id` made again from `geom`, a fresh reading of its source, with new points and

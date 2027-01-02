@@ -41,6 +41,8 @@ pub struct EndPlate {
     pub canvas: crate::end_plate_canvas::Canvas,
     /// The Plates row shows every plate's name (else the first and last).
     pub plates_open: bool,
+    /// The material of every end plate and face plate.
+    pub material: crate::material_picker::Setting,
 }
 
 impl Default for EndPlate {
@@ -58,6 +60,7 @@ impl Default for EndPlate {
             generated: None,
             canvas: Default::default(),
             plates_open: false,
+            material: crate::material_picker::Setting::saved(crate::material_picker::Choice::Member),
         }
     }
 }
@@ -621,6 +624,8 @@ pub(crate) fn rows(
             .collect();
         host.end_plate_plates(tr!(app, "ui.end_plate.placed"), &names, &mut k.plates_open);
     }
+    let members = crate::material_picker::members(&app.session, crate::selection::items(inputs, 0));
+    crate::material_picker::row(&app.session, host, "end_plate_material", &mut k.material, Some(&members));
     for (i, line) in k.left_out.iter().enumerate() {
         host.show([Field::warning(&format!("end_plate_left_out_{i}"), line)]);
     }
@@ -763,13 +768,19 @@ pub fn commands(app: &SolveApp, k: &EndPlate, inputs: &[SelInput], extra: &Map<S
             args.entry(key.clone()).or_insert_with(|| v.clone());
         }
     }
+    k.material.send(&mut args);
     Ok(vec![("frame.end_plate".into(), args)])
 }
 
-/// The preview also inspects the type it builds, for the panel: the edited feature, or the one
-/// the new type becomes (the design's next id, which `frame.end_plate` takes).
+/// The type the dialog makes: the edited feature, or the id `frame.end_plate` gives a new one. After an
+/// Undo that is not the design's own counter, which went back (#46702).
+pub(crate) fn type_id(app: &SolveApp, k: &EndPlate) -> Option<u64> {
+    k.feature.or_else(|| app.session.next_item_id().ok())
+}
+
+/// The preview also inspects the type it builds, for the panel.
 pub fn preview(app: &SolveApp, k: &EndPlate, cmds: &mut Vec<(String, Value)>) {
-    let feature = k.feature.unwrap_or_else(|| app.session.doc.next_id.max(1));
+    let Some(feature) = type_id(app, k) else { return };
     let mut inspect = json!({ "feature": feature });
     // Only while the Edit Plate window shows the Mating Surface: the kind shown, whose scan lines
     // inspect then asks the kernel for (stepping to another kind asks again).
@@ -800,7 +811,8 @@ pub fn for_feature(app: &SolveApp, id: u64, kind: &FeatureKind) -> Option<(Kind,
     if let Some(m) = mating {
         params["mating"] = serde_json::to_value(m).ok()?;
     }
-    let mut k = EndPlate { feature: Some(id), ..EndPlate::default() };
+    let material = app.session.doc.feature(id).map(crate::material_picker::Choice::of).map(crate::material_picker::Setting::saved);
+    let mut k = EndPlate { feature: Some(id), material: material.unwrap_or_default(), ..EndPlate::default() };
     let state = app.session.model.state();
     let world = app.session.world_state().ok();
     let mut items = Vec::new();

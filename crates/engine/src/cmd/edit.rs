@@ -25,6 +25,7 @@ use crate::schema::edit::{
     TimelineSuppressResult, TimelineUngroupParams, TimelineUngrouped,
 };
 use crate::schema::edit::{DimensionsOnClick, DimensionsOnClickParams};
+use crate::schema::parameters::WarnedFeature;
 use crate::schema::select::{
     EdgeConvexity, EdgeLoopParams, EdgeLoopResult, ParallelEdgesParams, PartialPick, SameLookParams, SameSurfaceParams, SelectAllParams,
     SelectClearParams, SelectClearResult, SelectFilterParams, SelectFilterResult, SelectInvertParams, SelectItem, SelectMode, SelectSetParams,
@@ -100,7 +101,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(crate::schema::output_schema_for::<crate::schema::edit::UndoResult>)
         .params(
             "no parameters → undone: the undo history's label of the step taken back; undone_steps?: how many commands that one step took back, \
-             when it grouped more than one. Takes back the latest step of the drawing open when it has focus, otherwise of the model; with a sketch \
+             when it grouped more than one; failing?: [{feature, error}] (the features that fail now and did not before). Takes back the latest step of the drawing open when it has focus, otherwise of the model; with a sketch \
              of the model open and nothing done in it, closes the sketch instead (undone: Edit Sketch). Refused with nothing to undo",
         ),
     CommandSpec::new("edit.redo", "Redo", crate::checked!("edit.redo", redo))
@@ -113,7 +114,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(crate::schema::output_schema_for::<crate::schema::edit::RedoResult>)
         .params(
             "no parameters → redone: the undo history's label of the step done again; redone_steps?: how many commands that one step did again, \
-             when it grouped more than one. Does again the latest step undone in the drawing open when it has focus, otherwise in the model. Refused with nothing to redo",
+             when it grouped more than one; failing?: [{feature, error}] (the features that fail now and did not before). Does again the latest step undone in the drawing open when it has focus, otherwise in the model. Refused with nothing to redo",
         ),
     CommandSpec::new("edit.repeat", "Repeat Last Command", crate::checked!("edit.repeat", repeat))
         .icon("redo")
@@ -200,12 +201,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("rollback")
         .contract(&ROLLBACK_CONTRACT)
         .output(crate::schema::output_schema_for::<TimelineMarkerResult>)
-        .params("position: number of features to keep active, or \"end\" (omit = end) | feature: id|name (the marker goes right after it); give one of them, not both (a null position is not given)"),
+        .params("position: number of features to keep active, or \"end\" (omit = end) | feature: id|name (the marker goes right after it); give one of them, not both (a null position is not given) → marker, features; failing?: [{feature, error}] (the features that fail now and did not before; one that was after the marker counts as one that did not)"),
     CommandSpec::new("timeline.roll_to", "Roll History Marker", crate::checked!("timeline.roll_to", roll_to))
         .icon("rollback")
         .contract(&ROLL_TO_CONTRACT)
         .output(crate::schema::output_schema_for::<TimelineMarkerResult>)
-        .params("position: number of features to keep active, or \"end\" (omit = end) | feature: id|name (the marker goes right after it); give one of them, not both (a null position is not given)"),
+        .params("position: number of features to keep active, or \"end\" (omit = end) | feature: id|name (the marker goes right after it); give one of them, not both (a null position is not given) → marker, features; failing?: [{feature, error}] (the features that fail now and did not before; one that was after the marker counts as one that did not)"),
     CommandSpec::new("timeline.step_back", "Step History Back", crate::checked!("timeline.step_back", step_back))
         .icon("rollback")
         .contract(&STEP_BACK_CONTRACT)
@@ -215,7 +216,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("rollback")
         .contract(&STEP_FORWARD_CONTRACT)
         .output(crate::schema::output_schema_for::<TimelineMarkerResult>)
-        .params("→ marker: one step forward, the marker rolling one feature forward; at the end of the history the marker stays"),
+        .params("→ marker: one step forward, the marker rolling one feature forward; at the end of the history the marker stays; failing?: [{feature, error}] (the features that fail now and did not before)"),
     CommandSpec::new("timeline.roll_to_start", "Roll History to Start", crate::checked!("timeline.roll_to_start", roll_to_start))
         .icon("rollback")
         .contract(&ROLL_TO_START_CONTRACT)
@@ -225,7 +226,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("rollback")
         .contract(&ROLL_TO_END_CONTRACT)
         .output(crate::schema::output_schema_for::<TimelineMarkerResult>)
-        .params("→ marker: the marker to the end of the history, every feature built; at the end of the history the marker stays"),
+        .params("→ marker: the marker to the end of the history, every feature built; at the end of the history the marker stays; failing?: [{feature, error}] (the features that fail now and did not before)"),
     CommandSpec::new("timeline.reorder", "Reorder Feature", crate::checked!("timeline.reorder", reorder))
         .icon("reorder")
         .contract(&REORDER_CONTRACT)
@@ -268,7 +269,8 @@ pub static COMMANDS: &[CommandSpec] = &[
          e.g. {\"extent\": {\"distance\": \"30\"}} (extrude), {\"angle\": \"90 deg\"} (revolve); \
          a dotted key names a nested field ({\"plane.distance\": \"8 mm\"} = {\"plane\": {\"distance\": \"8 mm\"}}); \
          expressions are text, or a number in mm or degrees; a hole's `direction: null` clears its direction: it drills along the normal of the face its position lies on again, as a hole made without `direction`; a hole's `clearance: null` (or a `thread` given) drops its bolt record: a hole that followed a bolt parameter keeps the size it has now, and a recess its screw head sized is cut at its field's size, without the allowance, as taking the head off in Edit Hole does; a size given (`diameter`, `hole.cb_diameter`, `far.cb_diameter`) is the hole's own, even at the text it had; a change to `name`, `suppressed` or `component` is refused: timeline.rename, timeline.suppress and component.move_features make it} → recomputed: features rebuilt, restored: features whose earlier result for the same inputs was reused, \
-         failing?: [{feature, error}] lists features that worked before the change and now fail, failing_joints?: [{joint, name, why}] lists the joints and mates that solved before and cannot now, as joint.solve lists them in errors, \
+         failing?: [{feature, error}] lists features that worked before the change and now fail, failing_joints?: [{joint, name, why}] lists the joints and mates that solved before and cannot now, as joint.solve lists them in errors, warnings?: [{feature, warning}] (the \
+         features whose warning the edit gave, changed or ended: the warning now, null when it ended), note?: says which cuts now split a body, or split it into more pieces, and the pieces with their volumes, \
          notice?: {message, contact, action} (a join kept pieces that only touch as separate bodies: why, and the command that makes them one body)",
     ),
     CommandSpec::new("solid.convert_blend", "Convert Fillet / Chamfer", crate::checked!("solid.convert_blend", convert_blend))
@@ -503,7 +505,10 @@ fn undo(s: &mut Session, _p: &Value) -> Result<Value> {
         let spec = super::find_command("sketch.cancel").ok_or_else(|| EngineError::UnknownCommand("sketch.cancel".into()))?;
         spec.run_nested(s, &json!({}))?;
         s.refresh();
-        return reply("edit.undo", crate::schema::edit::UndoResult { undone: "Edit Sketch".into(), undone_steps: None, param_warnings: Vec::new() });
+        return reply(
+            "edit.undo",
+            crate::schema::edit::UndoResult { undone: "Edit Sketch".into(), undone_steps: None, failing: Vec::new(), param_warnings: Vec::new() },
+        );
     }
     let at = latest(&s.undo, s.history_part()).ok_or_else(|| nothing(s, "undo"))?;
     let prev = s.undo.get(at).cloned().ok_or_else(|| nothing(s, "undo"))?;
@@ -513,7 +518,15 @@ fn undo(s: &mut Session, _p: &Value) -> Result<Value> {
     let label = now.label.clone();
     s.redo.push(now);
     s.trim_step_evaluations();
-    reply("edit.undo", crate::schema::edit::UndoResult { undone: label, undone_steps: (steps > 1).then_some(steps), param_warnings: Vec::new() })
+    reply(
+        "edit.undo",
+        crate::schema::edit::UndoResult {
+            undone: label,
+            undone_steps: (steps > 1).then_some(steps),
+            failing: Vec::new(),
+            param_warnings: Vec::new(),
+        },
+    )
 }
 
 fn redo(s: &mut Session, _p: &Value) -> Result<Value> {
@@ -526,7 +539,15 @@ fn redo(s: &mut Session, _p: &Value) -> Result<Value> {
     s.undo.push(now);
     s.trim_undo_history();
     s.trim_step_evaluations();
-    reply("edit.redo", crate::schema::edit::RedoResult { redone: label, redone_steps: (steps > 1).then_some(steps), param_warnings: Vec::new() })
+    reply(
+        "edit.redo",
+        crate::schema::edit::RedoResult {
+            redone: label,
+            redone_steps: (steps > 1).then_some(steps),
+            failing: Vec::new(),
+            param_warnings: Vec::new(),
+        },
+    )
 }
 
 const ASSISTANT_CONTRACT: crate::schema::TypedContract<crate::schema::edit::AssistantParams> = crate::schema::TypedContract::new();
@@ -1759,7 +1780,7 @@ fn step_marker(s: &mut Session, cmd: &str, direction: i32) -> Result<Value> {
         },
     );
     s.clear_selection();
-    reply(cmd, TimelineMarkerResult { marker: s.doc.marker.unwrap_or(n), features: n, param_warnings: Vec::new() })
+    reply(cmd, TimelineMarkerResult { marker: s.doc.marker.unwrap_or(n), features: n, failing: Vec::new(), param_warnings: Vec::new() })
 }
 
 /// To the start of the history: `timeline.roll_to` with `position: 0`, as a command of its own
@@ -1823,7 +1844,7 @@ fn move_marker(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
         },
     );
     s.clear_selection();
-    reply(cmd, TimelineMarkerResult { marker: s.doc.marker.unwrap_or(n), features: n, param_warnings: Vec::new() })
+    reply(cmd, TimelineMarkerResult { marker: s.doc.marker.unwrap_or(n), features: n, failing: Vec::new(), param_warnings: Vec::new() })
 }
 
 /// The features named by `feature: id|name` and/or `features: [id|name]` (or one id|name), in
@@ -3070,6 +3091,19 @@ pub(crate) fn built_to(s: &Session, id: u64) -> Option<Session> {
     Some(built)
 }
 
+/// How many pieces each cut that split a body made, by feature id.
+fn split_pieces(s: &Session) -> BTreeMap<u64, usize> {
+    s.model.results.iter().filter_map(|r| Some((r.id, r.cut_split_pieces()?))).collect()
+}
+
+/// What the cuts say that split a body, or split one into more pieces than `before`
+/// ([`split_pieces`]), each after its feature's name (#36378). `None` when there are none.
+fn new_splits_note(s: &Session, before: &BTreeMap<u64, usize>) -> Option<String> {
+    let more = |r: &&solidcraft_doc::FeatureResult| r.cut_split_pieces().is_some_and(|n| before.get(&r.id).is_none_or(|had| n > *had));
+    let notes: Vec<String> = s.model.results.iter().filter(more).filter_map(|r| Some(format!("{}: {}", r.name, r.cut_split_note()?))).collect();
+    (!notes.is_empty()).then(|| notes.join("; "))
+}
+
 fn is_construction(kind: &FeatureKind) -> bool {
     matches!(kind, FeatureKind::ConstructionPlane { .. } | FeatureKind::ConstructionAxis { .. } | FeatureKind::ConstructionPoint { .. })
 }
@@ -3201,6 +3235,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         )
     };
     let defer = s.defers_edit_refresh() && !reads_model_throughout;
+    // Before the edits this one evaluates first, so their warnings and splits are told too.
+    let warned = WarnedFeature::before(&s.model.results);
+    let split = split_pieces(s);
     if reads_model_throughout {
         s.flush_deferred_edits_checked()?;
     }
@@ -3871,6 +3908,12 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
+    if matches!(nf.kind, FeatureKind::Patch { .. }) {
+        if !solidcraft_doc::same_patch_picks(&f.kind, &nf.kind) {
+            s.flush_deferred_edits();
+        }
+        super::features::keep_patch_facets(s, Some(&f.kind), &mut nf.kind);
+    }
     if !nf.kind.same_frame_inputs(&f.kind) {
         s.flush_deferred_edits_checked()?;
         let st = s.model.state_before(id);
@@ -4157,6 +4200,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 recomputed: 0,
                 restored: 0,
                 failing: Vec::new(),
+                warnings: Vec::new(),
                 note,
                 notice: None,
                 failing_joints: Vec::new(),
@@ -4182,7 +4226,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             recomputed: s.model.last_recomputed,
             restored: s.model.last_restored,
             failing: super::newly_failing_features(s, &worked),
-            note: note(s),
+            warnings: WarnedFeature::changed(&warned, &s.model.results),
+            note: [note(s), new_splits_note(s, &split)].into_iter().flatten().reduce(|a, b| format!("{a} {b}")),
             failing_joints: Vec::new(),
             notice: super::features::kept_separate_notice(s, id),
             param_warnings: Vec::new(),

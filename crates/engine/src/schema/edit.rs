@@ -128,6 +128,9 @@ pub struct UndoResult {
     /// `edit.redo` puts them all back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undone_steps: Option<usize>,
+    /// The features that fail now and did not fail before this step.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing: Vec<FailingFeature>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -147,6 +150,9 @@ pub struct RedoResult {
     /// message's changes, grouped when the message ended or the tab changed; Move/Copy).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redone_steps: Option<usize>,
+    /// The features that fail now and did not fail before this step.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing: Vec<FailingFeature>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -816,6 +822,10 @@ pub struct TimelineMarkerResult {
     pub marker: usize,
     /// How many features the timeline holds.
     pub features: usize,
+    /// The features that fail now and did not fail before: one that was after the marker, and so not
+    /// built, counts as one that did not. Never set when the marker moves back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing: Vec<FailingFeature>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -988,10 +998,14 @@ pub struct TimelineEditResult {
     /// Features that worked before the edit and now fail. Absent when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failing: Vec<FailingFeature>,
+    /// The features whose warning the edit gave, changed or ended. Absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<WarnedFeature>,
     /// That a loft saved leaning off its guide rails follows them after this edit, or that a
     /// reduced fillet, kept at the radius an older version saved it with, gets the size this
-    /// version builds. Also what went from the configuration table with an input the edit took
-    /// away, and the cells that still read one. Absent otherwise.
+    /// version builds. Also each cut that the edit makes split a body, or split it into more
+    /// pieces, with the pieces' names and volumes, and what went from the configuration table with
+    /// an input the edit took away, with the cells that still read one. Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// Joints and mates that solved before and cannot now (the face, edge or origin they hold went),
@@ -2741,6 +2755,140 @@ mod tests {
         assert!(!conforms(suppress().as_value(), suppress().as_value(), &json!({"feature": 1, "suppressed": true, "warnings": [5]})));
     }
 
+    /// The part of #30933: a 40 x 30 x 10 plate with a pocket, `Box2`, and a round on its floor, `Fillet1`.
+    fn plate_with_a_rounded_pocket() -> Session {
+        let mut s = Session::default();
+        for (id, p) in [
+            ("solid.box", json!({"length": 40, "width": 30, "height": 10, "center": [0, 0, 5], "body_name": "Plate"})),
+            ("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [-10, -10, 3], "operation": "cut", "targets": ["Plate"]})),
+            ("solid.fillet", json!({"edges": [[0, -10, 3], [0, 10, 3], [-10, 0, 3], [10, 0, 3]], "radius": 2})),
+        ] {
+            s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        }
+        s
+    }
+
+    fn floor_round_fails() -> Value {
+        json!([{"feature": "Fillet1", "error": "nothing to blend: `Box2` is suppressed"}])
+    }
+
+    /// #30933, redo.json: what Suppress says it breaks, Redo says again, and so does an Undo that brings the
+    /// failure back. A step that repairs it, or finds it failing already, names nothing.
+    #[test]
+    fn undo_and_redo_name_the_features_they_make_fail() {
+        let mut s = plate_with_a_rounded_pocket();
+        let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        assert_eq!(run("timeline.suppress", json!({"feature": "Box2"}))["failing"], floor_round_fails());
+        assert_eq!(run("edit.undo", json!({})), json!({"undone": "Suppress Feature"}));
+        let redone = run("edit.redo", json!({}));
+        assert_eq!(redone, json!({"redone": "Suppress Feature", "failing": floor_round_fails()}));
+        matches(output_schema_for::<RedoResult>(), "edit.redo", &redone);
+
+        run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0], "operation": "new"}));
+        assert!(run("edit.undo", json!({})).get("failing").is_none(), "it failed before");
+        assert!(run("edit.redo", json!({})).get("failing").is_none(), "it failed before");
+
+        run("timeline.suppress", json!({"feature": "Box2", "suppressed": false}));
+        let undone = run("edit.undo", json!({}));
+        assert_eq!(undone, json!({"undone": "Suppress Feature", "failing": floor_round_fails()}));
+        matches(output_schema_for::<UndoResult>(), "edit.undo", &undone);
+    }
+
+    /// #30933, rollback.json: each command that moves the marker forward names a feature that fails now that it is
+    /// built, whether the change that broke it came before or after the marker went back. Moved back, or where it
+    /// is already, it names nothing.
+    #[test]
+    fn moving_the_marker_forward_names_the_features_that_fail() {
+        for (id, p) in [
+            ("timeline.rollback", json!({"position": "end"})),
+            ("timeline.roll_to", json!({"position": "end"})),
+            ("timeline.roll_to_end", json!({})),
+            ("timeline.step_forward", json!({})),
+        ] {
+            for rolled_back_first in [true, false] {
+                let mut s = plate_with_a_rounded_pocket();
+                let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+                let back = json!({"features": 3, "marker": 2});
+                if rolled_back_first {
+                    assert_eq!(run("timeline.rollback", json!({"position": 2})), back);
+                }
+                assert_eq!(run("timeline.suppress", json!({"feature": "Box2"}))["failing"], floor_round_fails(), "{id}");
+                if !rolled_back_first {
+                    assert_eq!(run("timeline.rollback", json!({"position": 2})), back);
+                }
+                let forward = run(id, p.clone());
+                assert_eq!(forward, json!({"features": 3, "marker": 3, "failing": floor_round_fails()}), "{id}, back first: {rolled_back_first}");
+                matches(output_schema_for::<TimelineMarkerResult>(), id, &forward);
+                assert_eq!(run(id, p.clone()), json!({"features": 3, "marker": 3}), "{id} again");
+            }
+        }
+    }
+
+    fn run(s: &mut Session, id: &str, p: Value) -> Value {
+        s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+    }
+
+    /// The plate as an extrude of the sketch `Outline`, with the pocket `Box1` suppressed, so that `Fillet1` fails.
+    fn plate_from_a_sketch_whose_round_fails() -> Session {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-20, -15], "p1": [20, 15]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 10, "operation": "new", "body_name": "Plate"}));
+        let pocket = json!({"length": 20, "width": 20, "height": 10, "corner": [-10, -10, 3], "operation": "cut", "targets": ["Plate"]});
+        run(&mut s, "solid.box", pocket);
+        run(&mut s, "solid.fillet", json!({"edges": [[0, -10, 3], [0, 10, 3], [-10, 0, 3], [10, 0, 3]], "radius": 2}));
+        assert_eq!(run(&mut s, "timeline.suppress", json!({"feature": "Box1"}))["failing"][0]["feature"], "Fillet1");
+        s
+    }
+
+    fn failing_now(s: &Session) -> Vec<&str> {
+        s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.name.as_str()).collect()
+    }
+
+    /// While a sketch is open the features after it are not built. An Undo that closes it builds them again and
+    /// names none that failed when the sketch was opened.
+    #[test]
+    fn an_undo_that_closes_a_sketch_names_nothing_that_failed_before() {
+        let mut s = plate_from_a_sketch_whose_round_fails();
+        run(&mut s, "sketch.edit", json!({"sketch": "Outline"}));
+        assert_eq!(run(&mut s, "edit.undo", json!({})), json!({"undone": "Edit Sketch"}));
+        assert_eq!(failing_now(&s), ["Fillet1"]);
+    }
+
+    /// The round was after the marker when the sketch was opened, so it was not built. An Undo that closes the
+    /// sketch and puts the marker at the end builds it, and names it.
+    #[test]
+    fn an_undo_that_closes_a_sketch_names_what_was_after_the_marker() {
+        let mut s = plate_from_a_sketch_whose_round_fails();
+        run(&mut s, "timeline.rollback", json!({"position": 3}));
+        run(&mut s, "sketch.edit", json!({"sketch": "Outline", "restore_marker": null}));
+        let undone = run(&mut s, "edit.undo", json!({}));
+        assert_eq!((&undone["undone"], &undone["failing"][0]["feature"]), (&json!("Edit Sketch"), &json!("Fillet1")), "{undone}");
+        assert_eq!(undone["failing"].as_array().map(Vec::len), Some(1), "{undone}");
+    }
+
+    /// Closing the view a sketch is edited in finishes it, and the features after it wait for the next
+    /// evaluation. An Undo that comes first names what it breaks, not what failed when the sketch was opened.
+    #[test]
+    fn an_undo_right_after_a_sketchs_view_closed_names_nothing_that_failed_before() {
+        for (step, breaks) in [
+            (("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0], "operation": "new"})), false),
+            (("timeline.suppress", json!({"feature": "Box1", "suppressed": false})), true),
+        ] {
+            let mut s = plate_from_a_sketch_whose_round_fails();
+            run(&mut s, step.0, step.1);
+            run(&mut s, "sketch.edit", json!({"sketch": "Outline"}));
+            let view = s.sketching_view.unwrap_or(1) + 99;
+            s.sketching_view = Some(view);
+            assert!(s.prepare_view_close(view).unwrap().is_some() && s.needs_sketch_finish_evaluation());
+            assert!(failing_now(&s).is_empty(), "the round waits");
+            let undone = run(&mut s, "edit.undo", json!({}));
+            assert_eq!(undone.get("failing").is_some(), breaks, "{undone}");
+            assert_eq!(failing_now(&s), ["Fillet1"]);
+        }
+    }
+
     #[test]
     fn edit_and_suppress_report_newly_failing_features() {
         for (command, params, schema) in [
@@ -2767,6 +2915,81 @@ mod tests {
             let again = s.execute(command, &params).unwrap();
             assert!(s.model.result(cut_id).unwrap().error.is_some());
             assert!(again.get("failing").is_none(), "{command}: {again}");
+        }
+    }
+
+    /// An edit that leaves a joined wall floating names the wall and its warning (#36378), as
+    /// `parameters.change` does: once when it gives the warning, not while the warning stays, and
+    /// with `null` when it ends.
+    #[test]
+    fn an_edit_that_leaves_a_joined_wall_floating_lists_its_warning() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"name": "Base", "body_name": "Plate", "length": 40, "width": 20, "height": 10})).unwrap();
+        let wall = json!({"name": "Wall", "corner": [10, 5, 9], "length": 4, "width": 10, "height": 10, "operation": "join", "targets": "Plate"});
+        let wall = s.execute("solid.box", &wall).unwrap()["feature"].as_u64().unwrap();
+        let mut edit = |height: u32| {
+            let reply = s.execute("timeline.edit", &json!({"feature": "Base", "set": {"height": height}})).unwrap();
+            matches(output_schema_for::<TimelineEditResult>(), "timeline.edit", &reply);
+            (reply, s.model.result(wall).unwrap().warning.clone())
+        };
+        let (reply, warning) = edit(12);
+        assert!(warning.is_none() && reply.get("warnings").is_none(), "still one piece: {reply}");
+        let (reply, warning) = edit(5);
+        assert!(warning.as_ref().is_some_and(|w| w.contains("`Plate` is now in 2 separate pieces")), "{warning:?}");
+        assert_eq!(reply["warnings"], json!([{"feature": "Wall", "warning": warning}]), "{reply}");
+        let (reply, still) = edit(6);
+        assert!(still == warning && reply.get("warnings").is_none(), "the same warning as before: {still:?} {reply}");
+        let (reply, warning) = edit(10);
+        assert_eq!((&reply["warnings"], warning), (&json!([{"feature": "Wall", "warning": null}]), None), "{reply}");
+    }
+
+    /// An edit that makes a cut split its body says so in `note` (#36378), with the cut's name and
+    /// the pieces: when the plate gets thinner than the slot is deep, and when the slot itself is
+    /// made deeper. It is not said again while the body stays split, nor when it is whole again.
+    #[test]
+    fn an_edit_that_makes_a_cut_split_the_body_says_so_in_its_note() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"name": "Base", "body_name": "Plate", "length": 40, "width": 20, "height": 10})).unwrap();
+        let slot = json!({"name": "Slot", "corner": [18, -1, -1], "length": 4, "width": 22, "height": 6, "operation": "cut", "targets": "Plate"});
+        s.execute("solid.box", &slot).unwrap();
+        let split = |mm3: u32| json!(format!("Slot: the cut split `Plate` into 2 bodies: `Plate` ({mm3} mm³), `Plate (1)` ({mm3} mm³)"));
+        // Each piece is 18 x 20 mm, as high as the plate.
+        for (feature, height, note) in [
+            ("Base", 4, split(1440)),
+            ("Base", 3, Value::Null),
+            ("Base", 10, Value::Null),
+            ("Slot", 12, split(3600)),
+            ("Slot", 13, Value::Null),
+            ("Slot", 6, Value::Null),
+        ] {
+            let reply = s.execute("timeline.edit", &json!({"feature": feature, "set": {"height": height}})).unwrap();
+            assert_eq!(reply["note"], note, "{feature} {height}: {reply}");
+            assert!(reply.get("warnings").is_none(), "a split is no warning: {reply}");
+            matches(output_schema_for::<TimelineEditResult>(), "timeline.edit", &reply);
+        }
+    }
+
+    /// In a run of edits a batch evaluates once, the last edit's reply lists the warnings the whole
+    /// run gave, also when that edit evaluates the ones before it first, as one of an extrude does.
+    #[test]
+    fn the_last_edit_of_a_run_lists_the_warnings_the_run_gave() {
+        for last in [json!({"feature": "Base", "set": {"height": 7}}), json!({"feature": "Pad", "set": {"extent": {"distance": "7"}}})] {
+            let (mut s, _) = timeline_session(ParamCheck::Strict);
+            for box_params in [
+                json!({"name": "Plate", "body_name": "Slab", "corner": [100, 0, 0], "length": 20, "width": 20, "height": 10}),
+                json!({"name": "Wall", "corner": [105, 5, 9], "length": 4, "width": 10, "height": 10, "operation": "join", "targets": "Slab"}),
+            ] {
+                s.execute("solid.box", &box_params).unwrap();
+            }
+            s.set_defer_edit_refreshes(true);
+            let first = s.execute("timeline.edit", &json!({"feature": "Plate", "set": {"height": 5}})).unwrap();
+            s.set_defer_edit_refreshes(false);
+            assert!(first.get("warnings").is_none(), "not evaluated yet: {first}");
+            let reply = s.execute("timeline.edit", &last).unwrap();
+            let listed = reply["warnings"].as_array().unwrap_or_else(|| panic!("{last}: {reply}"));
+            assert_eq!(listed.len(), 1, "{last}: {reply}");
+            assert_eq!(listed[0]["feature"], "Wall", "{last}: {reply}");
+            assert!(listed[0]["warning"].as_str().is_some_and(|w| w.contains("2 separate pieces")), "{last}: {reply}");
         }
     }
 
