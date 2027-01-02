@@ -282,6 +282,10 @@ impl Renderer {
         for draw in highlight.hover_instanced.iter().chain(&highlight.selected_instanced).filter(|draw| draw.look == InstanceLook::Opaque) {
             draw.draw(pass, &depth.feedback_smooth, &depth.feedback_flat, tally);
         }
+        // `self.tri_hl` uses `solid_layout` (groups 0, 1, 2); bind groups 1 and 2 after the
+        // 1-group depth/feedback pipelines above.
+        pass.set_bind_group(1, &self.access_bind, &[]);
+        pass.set_bind_group(2, &self.ao.maps.bind, &[]);
         for key in &highlight.block_order {
             if let Some(block) = highlight.blocks.get(key).filter(|block| block.class(TriClass::Opaque).is_some()) {
                 pass.set_pipeline(&self.tri_hl);
